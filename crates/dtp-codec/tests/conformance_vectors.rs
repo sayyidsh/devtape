@@ -195,6 +195,55 @@ fn generate_and_validate_conformance_vectors() {
         "integrity tampering".into(),
         container(&archive),
     ));
+    let mut mcp_manifest = manifest();
+    mcp_manifest.extensions = vec!["ext.mcp.v1".into()];
+    mcp_manifest.redaction = RedactionAttestation {
+        ruleset_version: "dtp-scrub-0.1+custom:9a8b7c".into(),
+        redacted_count: 1,
+        local_map_excluded: true,
+    };
+    let mcp_events = vec![
+        envelope(1, start()),
+        envelope(
+            2,
+            CoreEvent::Extension {
+                extension_id: "ext.mcp.v1".into(),
+                event_name: "mcp_exchange".into(),
+                payload: serde_json::json!({
+                    "server": "repo-inspector",
+                    "id": 1,
+                    "method": "tools/call",
+                    "tool_name": "search_logs",
+                    "status": "ok",
+                    "is_error": false,
+                    "latency_ms": 8,
+                    "params": {
+                        "name": "search_logs",
+                        "arguments": { "token": "<DTP:REDACTED:CORP_TOKEN:1a2b3c>" }
+                    },
+                    "response": {
+                        "content": [{ "type": "text", "text": "matched 1 event" }],
+                        "isError": false
+                    },
+                    "truncated": false
+                }),
+            },
+        ),
+        envelope(
+            3,
+            CoreEvent::SessionEnd {
+                total_events: 3,
+                duration_ms: 9,
+            },
+        ),
+    ];
+    let mcp_archive = TapeArchive::new(mcp_manifest, mcp_events).unwrap();
+    vectors.push((
+        "17_mcp_tool_exchange_custom_scrub.tape".into(),
+        "valid".into(),
+        "mcp_tool_exchange_custom_scrub".into(),
+        mcp_archive.encode().unwrap(),
+    ));
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/conformance");
     fs::create_dir_all(&dir).unwrap();
     let mut index = Vec::new();

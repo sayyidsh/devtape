@@ -78,5 +78,10 @@
     "description": "integrity tampering",
     "expected": "IntegrityMismatch",
     "filename": "16_tampered_integrity_blake3.tape"
+  },
+  {
+    "description": "mcp_tool_exchange_custom_scrub",
+    "expected": "valid",
+    "filename": "17_mcp_tool_exchange_custom_scrub.tape"
   }
 ]

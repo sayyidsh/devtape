@@ -183,3 +183,30 @@ Thread: https://x.com/sayyid_sh/status/2125227587144159273
 > DevTape v0.3.0: `brew install sayyidsh/tap/devtape`. 398 KB browser decoder: https://sayyidsh.github.io/devtape/ — npm `@devtape/dtp-wasm` + PyO3 `devtape-dtp`, checked against all 16 golden vectors.
 >
 > Four-line Action: `uses: sayyidsh/devtape@v0.3.0` captures `ext.ci.v1` and scrubbed failure tapes. Opt-in loopback HTTPS CONNECT MITM uses tokio-rustls + per-host certs signed by an ephemeral rcgen CA; chunked split secrets are redacted. RecordSink streams to SQLite WAL live.
+
+
+---
+
+## 7. v0.5.0 Live Thread Updates (Show HN & X)
+
+### Show HN follow-up
+
+Thread: https://news.ycombinator.com/item?id=50628581
+
+> DevTape v0.5.0 is out across Homebrew (`brew install sayyidsh/tap/devtape`), crates.io (`cargo install devtape-cli` / `cargo add dtp-codec`), npm (`npm i devtape-dtp-wasm` with provenance), and PyPI (`pip install devtape-dtp`), verified against 17 golden conformance vectors plus continuous cargo-fuzz and PTY latency/memory benchmarks.
+>
+> What landed in v0.4–v0.5:
+> - Live session inspection & agent self-debugging: `devtape ps`, `devtape tail --follow`, and `devtape mcp --live` query active SQLite WAL recordings read-only before child exit.
+> - `ext.mcp.v1` capture: `devtape mcp-proxy` + `devtape record --mcp` record scrubbed JSON-RPC 2.0 MCP tool calls, arguments, responses, and latencies.
+> - Read-only replay, diff, search & offline HTML reports: `devtape replay` (HLC-paced, strips split `OSC 52` / `OSC 0-2` sequences, never executes commands), `devtape diff`, `devtape search`, and `devtape export --format html` (Viewer v2 with Timeline, HTTP, MCP, Git, and CI tabs).
+> - Project-scoped `.devtape.toml` custom `[[redact]]` regex rules (`dtp-scrub-0.1+custom:<blake3_6>`), byte-exact pre-rewind raw backups, and `devtape gc` store retention that protects active sessions.
+
+### X follow-up
+
+Thread: https://x.com/sayyid_sh/status/2125227587144159273
+
+> DevTape v0.5.0 is live on Homebrew, crates.io, npm (`devtape-dtp-wasm`), and PyPI (`devtape-dtp`):
+> • `devtape mcp --live` + `ps` / `tail`: AI agents can inspect active SQLite WAL sessions mid-run
+> • `devtape mcp-proxy` + `record --mcp`: scrubbed `ext.mcp.v1` tool-call & latency capture
+> • `devtape replay`, `diff`, `search`, `.devtape.toml` custom redaction & `devtape gc`
+> • Viewer v2 (Timeline / HTTP / MCP / Git / CI) + offline `--format html` reports: https://sayyidsh.github.io/devtape/

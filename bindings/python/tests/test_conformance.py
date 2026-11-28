@@ -9,15 +9,25 @@ MANIFEST = json.loads((VECTORS / "manifest.json").read_text())
 
 
 def test_manifest_coverage():
-    assert len(MANIFEST) == 16
-    assert sum(v["expected"] == "valid" for v in MANIFEST) == 10
+    assert len(MANIFEST) == 17
+    assert sum(v["expected"] == "valid" for v in MANIFEST) == 11
 
 
 @pytest.mark.parametrize("vector", MANIFEST, ids=lambda v: v["filename"])
 def test_conformance(vector):
     data = (VECTORS / vector["filename"]).read_bytes()
     if vector["expected"] == "valid":
-        assert json.loads(decode_tape_json(data))["manifest"]["session_id"]
+        decoded = json.loads(decode_tape_json(data))
+        assert decoded["manifest"]["session_id"]
+        if vector["filename"] == "17_mcp_tool_exchange_custom_scrub.tape":
+            assert decoded["manifest"]["extensions"] == ["ext.mcp.v1"]
+            assert decoded["manifest"]["redaction"]["ruleset_version"].startswith(
+                "dtp-scrub-0.1+custom:"
+            )
+            assert any(
+                ev["event"].get("extension_id") == "ext.mcp.v1"
+                for ev in decoded["events"]
+            )
     else:
         with pytest.raises(ValueError):
             decode_tape_json(data)
