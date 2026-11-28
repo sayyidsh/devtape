@@ -1,8 +1,197 @@
 use crate::CoreError;
-use dtp_codec::{CoreEvent, TapeArchive};
+use dtp_codec::{CoreEvent, StreamChannel, TapeArchive};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayChannelFilter {
+    Output,
+    All,
+    Stdout,
+    Stderr,
+    Stdin,
+}
+
+impl ReplayChannelFilter {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "output" => Ok(Self::Output),
+            "all" => Ok(Self::All),
+            "stdout" => Ok(Self::Stdout),
+            "stderr" => Ok(Self::Stderr),
+            "stdin" => Ok(Self::Stdin),
+            other => Err(format!(
+                "unsupported replay channel '{other}' (expected 'output', 'all', 'stdout', 'stderr', or 'stdin')"
+            )),
+        }
+    }
+
+    pub fn allows(self, ch: StreamChannel) -> bool {
+        match self {
+            Self::Output => matches!(ch, StreamChannel::Stdout | StreamChannel::Stderr),
+            Self::All => true,
+            Self::Stdout => ch == StreamChannel::Stdout,
+            Self::Stderr => ch == StreamChannel::Stderr,
+            Self::Stdin => ch == StreamChannel::Stdin,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplayPayload {
+    Stream {
+        channel: StreamChannel,
+        data: String,
+    },
+    Header(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayStep {
+    pub delay_ms: u64,
+    pub seq: u64,
+    pub span_id: String,
+    pub payload: ReplayPayload,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReplayOptions {
+    pub speed: f64,
+    pub max_delay_ms: Option<u64>,
+    pub no_wait: bool,
+    pub span_id: Option<String>,
+    pub channel: ReplayChannelFilter,
+    pub include_headers: bool,
+}
+
+impl Default for ReplayOptions {
+    fn default() -> Self {
+        Self {
+            speed: 1.0,
+            max_delay_ms: Some(2_000),
+            no_wait: false,
+            span_id: None,
+            channel: ReplayChannelFilter::Output,
+            include_headers: false,
+        }
+    }
+}
+
+/// Build a deterministic, read-only terminal replay plan from a verified `TapeArchive`.
+/// Strictly sanitizes all replay strings via `dtp_wasm::sanitize_archive` (`OSC 52` / window-title
+/// stripping across split chunks) and never executes recorded shell commands (RFC-0001 §6.4).
+pub fn build_replay_plan(
+    raw_archive: &TapeArchive,
+    opts: &ReplayOptions,
+) -> Result<Vec<ReplayStep>, String> {
+    if !opts.speed.is_finite() || opts.speed <= 0.0 {
+        return Err("replay --speed must be a positive finite number".into());
+    }
+    let mut archive = raw_archive.clone();
+    dtp_wasm::sanitize_archive(&mut archive);
+
+    let mut steps = Vec::new();
+    let mut prev_ms: Option<u64> = None;
+
+    for env in archive.events {
+        if let Some(ref wanted_span) = opts.span_id {
+            if &env.span_id != wanted_span {
+                continue;
+            }
+        }
+        let payload = match env.event {
+            CoreEvent::StreamChunk { channel, data } => {
+                if !opts.channel.allows(channel) || data.is_empty() {
+                    continue;
+                }
+                ReplayPayload::Stream { channel, data }
+            }
+            CoreEvent::SpanStart { kind, label } if opts.include_headers => {
+                ReplayPayload::Header(format!("[devtape:span_start] ({kind}) {label}"))
+            }
+            CoreEvent::SpanEnd {
+                exit_code,
+                duration_ms,
+            } if opts.include_headers => ReplayPayload::Header(format!(
+                "[devtape:span_end] exit_code={exit_code} duration_ms={duration_ms}"
+            )),
+            CoreEvent::DropMarker {
+                bytes_dropped,
+                reason,
+            } if opts.include_headers => ReplayPayload::Header(format!(
+                "[devtape:drop_marker] {bytes_dropped} bytes dropped ({reason})"
+            )),
+            CoreEvent::StateSnapshot {
+                tree_blake3,
+                changed_files,
+            } if opts.include_headers => ReplayPayload::Header(format!(
+                "[devtape:git_snapshot] tree_blake3={tree_blake3} files={}",
+                changed_files.join(",")
+            )),
+            CoreEvent::Extension {
+                extension_id,
+                event_name,
+                payload,
+            } if opts.include_headers => {
+                let summary = match extension_id.as_str() {
+                    "ext.http.v1" => {
+                        let m = payload.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        let u = payload.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                        let s = payload.get("status").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let l = payload
+                            .get("latency_ms")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        format!("[devtape:http] {m} {u} -> {s} ({l} ms)")
+                    }
+                    "ext.mcp.v1" => {
+                        let srv = payload.get("server").and_then(|v| v.as_str()).unwrap_or("");
+                        let method = payload.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        let status = payload
+                            .get("status")
+                            .or_else(|| payload.get("direction"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if let Some(tool) = payload.get("tool_name").and_then(|v| v.as_str()) {
+                            format!("[devtape:mcp] {srv} {method}({tool}) -> {status}")
+                        } else {
+                            format!("[devtape:mcp] {srv} {method} -> {status}")
+                        }
+                    }
+                    _ => format!("[devtape:{extension_id}:{event_name}]"),
+                };
+                ReplayPayload::Header(dtp_codec::sanitize_ansi_for_replay(&summary))
+            }
+            _ => continue,
+        };
+
+        let raw_delta_ms = match prev_ms {
+            Some(prev) => env.hlc.physical_ms.saturating_sub(prev),
+            None => 0,
+        };
+        prev_ms = Some(env.hlc.physical_ms);
+
+        let delay_ms = if opts.no_wait || raw_delta_ms == 0 {
+            0
+        } else {
+            let scaled = (raw_delta_ms as f64 / opts.speed).round() as u64;
+            match opts.max_delay_ms {
+                Some(cap) if cap > 0 => scaled.min(cap),
+                _ => scaled,
+            }
+        };
+
+        steps.push(ReplayStep {
+            delay_ms,
+            seq: env.seq,
+            span_id: env.span_id,
+            payload,
+        });
+    }
+
+    Ok(steps)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamFilter {

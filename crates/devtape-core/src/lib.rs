@@ -2,7 +2,8 @@
 //! Single-writer SQLite WAL session store and privacy-profile exporter.
 mod analysis;
 pub use analysis::{
-    diff_archives, search_archive, EventCountDelta, GitDiffSummary, HttpExchangeDiff, SearchMatch,
+    build_replay_plan, diff_archives, search_archive, EventCountDelta, GitDiffSummary,
+    HttpExchangeDiff, ReplayChannelFilter, ReplayOptions, ReplayPayload, ReplayStep, SearchMatch,
     StreamFilter, TapeDiffReport,
 };
 use devtape_scrub::{CustomRule, Scrubber, RULESET_VERSION};

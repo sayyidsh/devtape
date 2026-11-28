@@ -167,6 +167,8 @@ mod tests {
             "Stdin",
             "Git",
             "HTTP",
+            "MCP",
+            "ext.mcp.v1",
             "DropMarkers",
             "textContent",
             "search",

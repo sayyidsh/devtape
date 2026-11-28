@@ -34,6 +34,32 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         port: u16,
     },
+    /// Replay a .tape archive or stored session read-only in the terminal (never executes commands).
+    Replay {
+        /// Path to a .tape file or a stored SQLite WAL session ID.
+        target: String,
+        /// Playback speed multiplier (e.g. 2.0 for 2x faster, 0.5 for half speed).
+        #[arg(long, default_value_t = 1.0)]
+        speed: f64,
+        /// Maximum idle pause between events in milliseconds (0 disables the cap).
+        #[arg(long, default_value_t = 2_000)]
+        max_delay_ms: u64,
+        /// Emit all replay events immediately without sleeping between HLC timestamps.
+        #[arg(long)]
+        no_wait: bool,
+        /// Replay only events matching a specific causal span ID.
+        #[arg(long)]
+        span: Option<String>,
+        /// Stream channel filter: output (stdout+stderr), all, stdout, stderr, or stdin.
+        #[arg(long, default_value = "output")]
+        channel: String,
+        /// Print lifecycle, HTTP, MCP, Git, and DropMarker header annotations inline.
+        #[arg(long)]
+        headers: bool,
+        /// SQLite session database path when replaying a stored session ID.
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
     /// Serve read-only MCP tools over stdio for a .tape archive or live SQLite WAL store.
     Mcp {
         /// Path to a .tape archive (required unless --live is set).
@@ -840,6 +866,64 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             let viewer = devtape_ui::Viewer::bind(port, archive).await?;
             println!("http://{}", viewer.local_addr()?);
             viewer.serve().await?;
+        }
+        Commands::Replay {
+            target,
+            speed,
+            max_delay_ms,
+            no_wait,
+            span,
+            channel,
+            headers,
+            db,
+        } => {
+            let ch_filter = devtape_core::ReplayChannelFilter::parse(&channel)?;
+            let archive = if Path::new(&target).is_file() {
+                TapeArchive::decode(&fs::read(&target)?)?
+            } else {
+                let db_path = resolve_db_path(db)?;
+                let (loaded, _) =
+                    devtape_core::load_session_readonly(&db_path, Some(&target), 3_000)?;
+                loaded
+            };
+            let steps = devtape_core::build_replay_plan(
+                &archive,
+                &devtape_core::ReplayOptions {
+                    speed,
+                    max_delay_ms: if max_delay_ms == 0 {
+                        None
+                    } else {
+                        Some(max_delay_ms)
+                    },
+                    no_wait,
+                    span_id: span,
+                    channel: ch_filter,
+                    include_headers: headers,
+                },
+            )?;
+            let mut stdout = io::stdout();
+            let mut stderr = io::stderr();
+            for step in steps {
+                if step.delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(step.delay_ms)).await;
+                }
+                match step.payload {
+                    devtape_core::ReplayPayload::Stream { channel, data } => match channel {
+                        StreamChannel::Stderr => {
+                            stderr.write_all(data.as_bytes())?;
+                            stderr.flush()?;
+                        }
+                        StreamChannel::Stdout | StreamChannel::Stdin => {
+                            stdout.write_all(data.as_bytes())?;
+                            stdout.flush()?;
+                        }
+                    },
+                    devtape_core::ReplayPayload::Header(line) => {
+                        writeln!(stderr, "{line}")?;
+                        stderr.flush()?;
+                    }
+                }
+            }
         }
         Commands::Mcp {
             tape,

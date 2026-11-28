@@ -4,7 +4,7 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>DevTape Viewer</title>
 <style>
-:root{color-scheme:dark;--bg:#10151d;--panel:#18212c;--text:#e8eef3;--muted:#9babb9;--accent:#7dd9c8}*{box-sizing:border-box}body{font:15px system-ui,sans-serif;background:var(--bg);color:var(--text);margin:0}main{max-width:1100px;margin:auto;padding:28px}header{display:flex;align-items:center;justify-content:space-between;gap:1rem}h1{font-size:24px;margin:0}h2{font-size:17px}.badge{color:var(--muted);font-size:12px}section{background:var(--panel);padding:18px;border-radius:12px;margin:16px 0}#dropzone{border:1px dashed #708592;text-align:center}#dropzone.active{border-color:var(--accent)}button,input{font:inherit;color:inherit;background:#202e3a;border:1px solid #526474;border-radius:6px;padding:8px}button{cursor:pointer}button[aria-pressed=true]{background:#27675e;border-color:var(--accent)}.actions{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-top:8px}.filters{display:flex;flex-wrap:wrap;gap:6px}.search{width:100%;margin:12px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;font:13px ui-monospace,monospace}article{padding:12px 0;border-top:1px solid #344452}#message{color:#ffcc8a;white-space:pre-wrap}label{color:var(--muted)}input[type=range]{width:100%;padding:0}a{color:var(--accent)}
+:root{color-scheme:dark;--bg:#10151d;--panel:#18212c;--text:#e8eef3;--muted:#9babb9;--accent:#7dd9c8;--err:#ff8a8a}*{box-sizing:border-box}body{font:15px system-ui,sans-serif;background:var(--bg);color:var(--text);margin:0}main{max-width:1100px;margin:auto;padding:28px}header{display:flex;align-items:center;justify-content:space-between;gap:1rem}h1{font-size:24px;margin:0}h2{font-size:17px}.badge{color:var(--muted);font-size:12px}.pill{display:inline-block;font-size:12px;padding:2px 8px;border-radius:999px;background:#243444;color:var(--accent);margin:0 6px 6px 0}.pill.error{color:var(--err);background:#3a2228}section{background:var(--panel);padding:18px;border-radius:12px;margin:16px 0}#dropzone{border:1px dashed #708592;text-align:center}#dropzone.active{border-color:var(--accent)}button,input{font:inherit;color:inherit;background:#202e3a;border:1px solid #526474;border-radius:6px;padding:8px}button{cursor:pointer}button[aria-pressed=true]{background:#27675e;border-color:var(--accent)}.actions{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-top:8px}.filters{display:flex;flex-wrap:wrap;gap:6px}.search{width:100%;margin:12px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;font:13px ui-monospace,monospace}article{padding:12px 0;border-top:1px solid #344452}#message{color:#ffcc8a;white-space:pre-wrap}label{color:var(--muted)}input[type=range]{width:100%;padding:0}a{color:var(--accent)}
 </style>
 </head>
 <body><main>
@@ -12,8 +12,8 @@
 <section id="dropzone"><p>Drop a .tape or JSON archive here, choose a file, or try the interactive demo session.</p><div class="actions"><input id="file" type="file" accept=".tape,.json,application/json"><button id="sample" type="button">Load Sample Failing Tape</button></div></section>
 <p id="message" role="status"></p>
 <section><h2>Manifest &amp; Redaction Attestation</h2><pre id="manifest">Open a recording to begin.</pre></section>
-<section><div class="filters" id="tabs" role="tablist"><button type="button" aria-pressed="true">Timeline</button><button type="button" aria-pressed="false">HTTP</button><button type="button" aria-pressed="false">Git</button><button type="button" aria-pressed="false">CI</button></div><input class="search" id="search" type="search" placeholder="Search events and streams" aria-label="Search events and streams"><span id="search-count">0 matches</span> <button id="search-clear" type="button">Clear</button> <button id="search-next" type="button">Next match</button><div id="timeline-controls"><h2>Timeline</h2><div class="filters" id="filters">
-<button type="button" aria-pressed="true">All</button><button type="button" aria-pressed="false">Failures</button><button type="button" aria-pressed="false">Stdout</button><button type="button" aria-pressed="false">Stdin</button><button type="button" aria-pressed="false">Git</button><button type="button" aria-pressed="false">HTTP</button><button type="button" aria-pressed="false">DropMarkers</button>
+<section><div class="filters" id="tabs" role="tablist"><button type="button" aria-pressed="true">Timeline</button><button type="button" aria-pressed="false">HTTP</button><button type="button" aria-pressed="false">MCP</button><button type="button" aria-pressed="false">Git</button><button type="button" aria-pressed="false">CI</button></div><input class="search" id="search" type="search" placeholder="Search events and streams" aria-label="Search events and streams"><span id="search-count">0 matches</span> <button id="search-clear" type="button">Clear</button> <button id="search-next" type="button">Next match</button><div id="timeline-controls"><h2>Timeline</h2><div class="filters" id="filters">
+<button type="button" aria-pressed="true">All</button><button type="button" aria-pressed="false">Failures</button><button type="button" aria-pressed="false">Stdout</button><button type="button" aria-pressed="false">Stdin</button><button type="button" aria-pressed="false">Git</button><button type="button" aria-pressed="false">HTTP</button><button type="button" aria-pressed="false">MCP</button><button type="button" aria-pressed="false">DropMarkers</button>
 </div><label for="timeline">Show events through <span id="position">0</span></label><input id="timeline" type="range" min="0" max="0" value="0"></div><div id="events"></div></section>
 </main><script id="devtape-embedded-tape" type="application/json"></script><script>
 'use strict';
@@ -39,7 +39,7 @@ const SAMPLE_TAPE = {
     extensions: ['ext.git.v1', 'ext.http.v1', 'ext.mcp.v1'],
     redaction: {
       ruleset_version: 'dtp-scrub-0.1',
-      redacted_count: 2,
+      redacted_count: 3,
       local_map_excluded: true
     }
   },
@@ -50,12 +50,13 @@ const SAMPLE_TAPE = {
     {seq:3,hlc:{physical_ms:1763980000150,logical:0,node_id:3},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'stream_chunk',channel:'stdin',data:'export STRIPE_KEY=<DTP:REDACTED:API_KEY:4e91c2>\n'}},
     {seq:4,hlc:{physical_ms:1763980000210,logical:0,node_id:2},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'stream_chunk',channel:'stdout',data:'running 3 tests\ntest checkout::idempotency_check ... ok\ntest checkout::webhook_signature ... FAILED\n'}},
     {seq:5,hlc:{physical_ms:1763980000280,logical:0,node_id:10},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'extension',extension_id:'ext.http.v1',event_name:'http_exchange',payload:{method:'POST',url:'http://127.0.0.1:4123/v1/charges',request_headers:[{name:'Host',value:'127.0.0.1:4123'},{name:'Authorization',value:'<DTP:REDACTED:BEARER:81c0f9>'}],response_headers:[{name:'Content-Type',value:'application/json'}],request_body:'{"amount":4900,"currency":"usd"}',response_body:'{"error":"signature_Verification_failed"}',request_body_truncated:false,response_body_truncated:false,status:502,latency_ms:18,request_bytes:32,response_bytes:41,bytes:73}}},
-    {seq:6,hlc:{physical_ms:1763980000320,logical:0,node_id:4},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'stream_chunk',channel:'stderr',data:'thread \'checkout::webhook_signature\' panicked at src/checkout.rs:142:9:\nassertion `left == right` failed: upstream loopback returned HTTP 502\n'}},
-    {seq:7,hlc:{physical_ms:1763980000350,logical:0,node_id:2},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'drop_marker',bytes_dropped:16384,reason:'qos0_channel_backpressure'}},
-    {seq:8,hlc:{physical_ms:1763980000410,logical:0,node_id:1},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'span_end',exit_code:101,duration_ms:290}},
-    {seq:9,hlc:{physical_ms:1763980000430,logical:0,node_id:1},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'state_snapshot',tree_blake3:'3b9a841e77c0f1d2e3a4b5c6d7e8f90112233445566778899aabbccddeeff012',changed_files:['src/checkout.rs','tests/checkout_flow.rs']}},
-    {seq:10,hlc:{physical_ms:1763980000431,logical:1,node_id:1},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'extension',extension_id:'ext.git.v1',event_name:'shadow_snapshot',payload:{snapshot_id:'snap_01',git_tree_oid:'4b825dc642cb6eb9a060e54bf8d69288fbee4904',head_oid:'a912bb975fe986d7928d5236fd4ec30b8f410921',branch:'main'}}},
-    {seq:11,hlc:{physical_ms:1763980000450,logical:0,node_id:1},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'session_end',total_events:11,duration_ms:350}}
+    {seq:6,hlc:{physical_ms:1763980000300,logical:0,node_id:3},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'extension',extension_id:'ext.mcp.v1',event_name:'mcp_exchange',payload:{server:'payments-mcp',id:7,method:'tools/call',tool_name:'verify_webhook_secret',status:'error',is_error:true,latency_ms:24,params:{name:'verify_webhook_secret',arguments:{api_key:'<DTP:REDACTED:API_KEY:4e91c2>'}},response:{content:[{type:'text',text:'upstream signature mismatch (HTTP 502)'}],isError:true},truncated:false}}},
+    {seq:7,hlc:{physical_ms:1763980000320,logical:0,node_id:4},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'stream_chunk',channel:'stderr',data:'thread \'checkout::webhook_signature\' panicked at src/checkout.rs:142:9:\nassertion `left == right` failed: upstream loopback returned HTTP 502\n'}},
+    {seq:8,hlc:{physical_ms:1763980000350,logical:0,node_id:2},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'drop_marker',bytes_dropped:16384,reason:'qos0_channel_backpressure'}},
+    {seq:9,hlc:{physical_ms:1763980000410,logical:0,node_id:1},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'span_end',exit_code:101,duration_ms:290}},
+    {seq:10,hlc:{physical_ms:1763980000430,logical:0,node_id:1},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'state_snapshot',tree_blake3:'3b9a841e77c0f1d2e3a4b5c6d7e8f90112233445566778899aabbccddeeff012',changed_files:['src/checkout.rs','tests/checkout_flow.rs']}},
+    {seq:11,hlc:{physical_ms:1763980000431,logical:1,node_id:1},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'extension',extension_id:'ext.git.v1',event_name:'shadow_snapshot',payload:{snapshot_id:'snap_01',git_tree_oid:'4b825dc642cb6eb9a060e54bf8d69288fbee4904',head_oid:'a912bb975fe986d7928d5236fd4ec30b8f410921',branch:'main'}}},
+    {seq:12,hlc:{physical_ms:1763980000450,logical:0,node_id:1},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'session_end',total_events:12,duration_ms:350}}
   ]
 };
 function showError(error) { byId('message').textContent = String(error); }
@@ -78,9 +79,16 @@ function matches(item) {
   case 'Stdin': return e.type === 'stream_chunk' && e.channel === 'stdin';
   case 'Git': return e.extension_id === 'ext.git.v1' || e.type === 'state_snapshot';
   case 'HTTP': return e.extension_id === 'ext.http.v1';
+  case 'MCP': return e.extension_id === 'ext.mcp.v1';
   case 'DropMarkers': return e.type === 'drop_marker';
   default: return true;
  }
+}
+function addPill(parent, text, isError) {
+ const span = document.createElement('span');
+ span.className = isError ? 'pill error' : 'pill';
+ span.textContent = text;
+ parent.appendChild(span);
 }
 function render() {
  const root=byId('events'); root.replaceChildren();
@@ -90,14 +98,25 @@ function render() {
  const items=archive ? (tab === 'Timeline' ? archive.events.slice(0,max).filter(matches) : archive.events.filter(item => {
   const e=item.event || {};
   return tab === 'HTTP' ? e.extension_id === 'ext.http.v1' && e.event_name === 'http_exchange' :
+   tab === 'MCP' ? e.extension_id === 'ext.mcp.v1' :
    tab === 'Git' ? e.type === 'state_snapshot' || e.extension_id === 'ext.git.v1' :
    e.extension_id === 'ext.ci.v1' && e.event_name === 'ci_context';
  })) : [];
  let count=0;
  for (const item of items) {
-  const e=item.event || {}, data=tab === 'Timeline' ? item : {seq:item.seq, type:e.type, event_name:e.event_name, ...(e.payload || {}), ...(e.type === 'state_snapshot' ? e : {})};
+  const e=item.event || {}, p=e.payload || {};
+  const data=tab === 'Timeline' ? item : {seq:item.seq, type:e.type, event_name:e.event_name, ...p, ...(e.type === 'state_snapshot' ? e : {})};
   const text=JSON.stringify(data,null,2); if (!text.toLocaleLowerCase().includes(query)) continue;
-  const article=document.createElement('article'), pre=document.createElement('pre'); pre.textContent=text; article.appendChild(pre); root.appendChild(article); count++;
+  const article=document.createElement('article');
+  if (tab === 'MCP') {
+   const bar=document.createElement('div');
+   if (p.server) addPill(bar, String(p.server), false);
+   if (p.method) addPill(bar, p.tool_name ? `${p.method} (${p.tool_name})` : String(p.method), false);
+   if (p.status || p.direction) addPill(bar, String(p.status || p.direction), Boolean(p.is_error || p.status === 'error' || p.status === 'incomplete'));
+   if (typeof p.latency_ms === 'number') addPill(bar, `${p.latency_ms} ms`, false);
+   article.appendChild(bar);
+  }
+  const pre=document.createElement('pre'); pre.textContent=text; article.appendChild(pre); root.appendChild(article); count++;
  }
  byId('search-count').textContent=`${query ? count : 0} matches`; matchIndex=-1;
 }
