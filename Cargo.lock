@@ -272,7 +272,9 @@ dependencies = [
 name = "devtape-mcp"
 version = "0.4.7"
 dependencies = [
+ "devtape-scrub",
  "dtp-codec",
+ "serde",
  "serde_json",
 ]
 
@@ -314,6 +316,7 @@ version = "0.4.7"
 dependencies = [
  "blake3",
  "regex",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

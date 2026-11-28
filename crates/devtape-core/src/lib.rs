@@ -5,7 +5,7 @@ pub use analysis::{
     diff_archives, search_archive, EventCountDelta, GitDiffSummary, HttpExchangeDiff, SearchMatch,
     StreamFilter, TapeDiffReport,
 };
-use devtape_scrub::{Scrubber, RULESET_VERSION};
+use devtape_scrub::{CustomRule, Scrubber, RULESET_VERSION};
 use dtp_codec::{
     CoreEvent, EventEnvelope, ExportProfile, StreamChannel, TapeArchive, TapeManifest,
 };
@@ -32,6 +32,8 @@ pub enum CoreError {
     Io(#[from] std::io::Error),
     #[error("store actor: {0}")]
     Actor(String),
+    #[error("scrub config: {0}")]
+    ScrubConfig(#[from] devtape_scrub::ScrubConfigError),
     #[error("session not found: {0}")]
     NotFound(String),
 }
@@ -560,6 +562,15 @@ impl SessionStore {
         id: &str,
         profile: ExportProfile,
     ) -> Result<(TapeArchive, ExportReviewReport), CoreError> {
+        self.export_session_with_rules(id, profile, &[])
+    }
+
+    pub fn export_session_with_rules(
+        &self,
+        id: &str,
+        profile: ExportProfile,
+        custom_rules: &[CustomRule],
+    ) -> Result<(TapeArchive, ExportReviewReport), CoreError> {
         self.flush()?;
         let conn = Connection::open(&self.path)?;
         let raw: Option<String> = conn
@@ -577,15 +588,322 @@ impl SessionStore {
                 &row.get::<_, String>(0)?,
             )?);
         }
-        export_archive_with_profile(manifest, events, profile)
+        export_archive_with_profile_and_rules(manifest, events, profile, custom_rules)
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredSessionOverview {
+    pub session_id: String,
+    pub status: SessionStatus,
+    pub command: String,
+    pub started_at_ms: u64,
+    pub elapsed_ms: u64,
+    pub event_count: u64,
+    pub redacted_count: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct GcOptions {
+    pub max_age_ms: Option<u64>,
+    pub max_sessions: Option<usize>,
+    pub dry_run: bool,
+    pub vacuum: bool,
+    pub stale_threshold_ms: u64,
+}
+
+impl Default for GcOptions {
+    fn default() -> Self {
+        Self {
+            max_age_ms: None,
+            max_sessions: None,
+            dry_run: false,
+            vacuum: false,
+            stale_threshold_ms: 3_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GcReport {
+    pub dry_run: bool,
+    pub scanned_sessions: usize,
+    pub protected_active_sessions: usize,
+    pub pruned_session_ids: Vec<String>,
+    pub pruned_events: u64,
+    pub remaining_sessions: usize,
+    pub vacuumed: bool,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+}
+
+fn sqlite_family_bytes(path: &Path) -> u64 {
+    let mut total = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let base = path.as_os_str().to_os_string();
+    for suffix in ["-wal", "-shm"] {
+        let mut side = base.clone();
+        side.push(suffix);
+        total = total.saturating_add(
+            std::fs::metadata(PathBuf::from(side))
+                .map(|m| m.len())
+                .unwrap_or(0),
+        );
+    }
+    total
+}
+
+/// List all sessions (active, stale, and completed) via a read-only SQLite WAL connection.
+pub fn list_sessions_readonly(
+    path: &Path,
+    stale_threshold_ms: u64,
+) -> Result<Vec<StoredSessionOverview>, CoreError> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(Duration::from_secs(2))?;
+    let has_sessions: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_sessions {
+        return Ok(Vec::new());
+    }
+    let has_runtime: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_runtime')",
+        [],
+        |r| r.get(0),
+    )?;
+    let now = now_ms();
+    let mut out = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT s.rowid, s.id, s.manifest, \
+         (SELECT COUNT(*) FROM events e WHERE e.session_id=s.id), \
+         EXISTS(SELECT 1 FROM events e WHERE e.session_id=s.id AND json_extract(e.event, '$.event.type')='session_end'), \
+         (SELECT json_extract(e.event, '$.hlc.physical_ms') FROM events e WHERE e.session_id=s.id ORDER BY e.id ASC LIMIT 1), \
+         (SELECT json_extract(e.event, '$.hlc.physical_ms') FROM events e WHERE e.session_id=s.id ORDER BY e.id DESC LIMIT 1), \
+         (SELECT json_extract(e.event, '$.event.label') FROM events e WHERE e.session_id=s.id AND json_extract(e.event, '$.event.type')='span_start' ORDER BY e.id ASC LIMIT 1) \
+         FROM sessions s ORDER BY s.rowid DESC",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let _rowid: i64 = row.get(0)?;
+        let id: String = row.get(1)?;
+        let raw_manifest: String = row.get(2)?;
+        let manifest: TapeManifest = serde_json::from_str(&raw_manifest)?;
+        let event_count: u64 = row.get(3)?;
+        let ended_in_events: bool = row.get(4)?;
+        let first_hlc_ms: Option<u64> = row.get(5)?;
+        let last_hlc_ms: Option<u64> = row.get(6)?;
+        let span_label: Option<String> = row.get(7)?;
+
+        let runtime_info: Option<(String, u64, u64, bool)> = if has_runtime {
+            conn.query_row(
+                "SELECT command, started_at_ms, heartbeat_at_ms, completed FROM session_runtime WHERE session_id=?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?
+        } else {
+            None
+        };
+
+        let (raw_cmd, started_at_ms, status) = match runtime_info {
+            Some((cmd, started, hb, completed)) => {
+                let st = if completed || ended_in_events {
+                    SessionStatus::Completed
+                } else if now.saturating_sub(hb) <= stale_threshold_ms {
+                    SessionStatus::Active
+                } else {
+                    SessionStatus::Stale
+                };
+                let chosen_cmd = if cmd.is_empty() {
+                    span_label.unwrap_or_default()
+                } else {
+                    cmd
+                };
+                (chosen_cmd, started, st)
+            }
+            None => (
+                span_label.unwrap_or_default(),
+                first_hlc_ms.unwrap_or(0),
+                SessionStatus::Completed,
+            ),
+        };
+
+        let elapsed_ms = match status {
+            SessionStatus::Active | SessionStatus::Stale => now.saturating_sub(started_at_ms),
+            SessionStatus::Completed => last_hlc_ms
+                .unwrap_or(started_at_ms)
+                .saturating_sub(first_hlc_ms.unwrap_or(started_at_ms)),
+        };
+
+        out.push(StoredSessionOverview {
+            session_id: id,
+            status,
+            command: Scrubber::new().scrub_str(&dtp_codec::sanitize_ansi_for_replay(&raw_cmd)),
+            started_at_ms,
+            elapsed_ms,
+            event_count,
+            redacted_count: manifest.redaction.redacted_count,
+        });
+    }
+    Ok(out)
+}
+
+/// Load a live in-progress or stored session from SQLite WAL read-only without blocking active writers.
+pub fn load_session_readonly(
+    path: &Path,
+    explicit_id: Option<&str>,
+    stale_threshold_ms: u64,
+) -> Result<(TapeArchive, SessionStatus), CoreError> {
+    let target_id = resolve_tail_session_id(path, explicit_id)?
+        .ok_or_else(|| CoreError::NotFound(explicit_id.unwrap_or("latest").to_string()))?;
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(Duration::from_secs(2))?;
+    let raw_manifest: Option<String> = conn
+        .query_row(
+            "SELECT manifest FROM sessions WHERE id=?1",
+            [&target_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let manifest: TapeManifest =
+        serde_json::from_str(&raw_manifest.ok_or_else(|| CoreError::NotFound(target_id.clone()))?)?;
+    drop(conn);
+    let (rows, status) = fetch_session_events_since(path, &target_id, 0, stale_threshold_ms)?;
+    let mut events: Vec<EventEnvelope> = rows.into_iter().map(|(_, env)| env).collect();
+    events.sort_by_key(|e| (e.hlc, e.seq));
+    for (idx, env) in events.iter_mut().enumerate() {
+        env.seq = idx as u64 + 1;
+    }
+    Ok((TapeArchive::new(manifest, events)?, status))
+}
+
+/// Prune completed/stale sessions from the SQLite WAL store according to `GcOptions`,
+/// strictly preserving any `SessionStatus::Active` live recording.
+pub fn gc_sessions(path: &Path, opts: &GcOptions) -> Result<GcReport, CoreError> {
+    if !path.exists() {
+        return Ok(GcReport {
+            dry_run: opts.dry_run,
+            scanned_sessions: 0,
+            protected_active_sessions: 0,
+            pruned_session_ids: Vec::new(),
+            pruned_events: 0,
+            remaining_sessions: 0,
+            vacuumed: false,
+            bytes_before: 0,
+            bytes_after: 0,
+        });
+    }
+    let bytes_before = sqlite_family_bytes(path);
+    let mut overviews = list_sessions_readonly(path, opts.stale_threshold_ms)?;
+    // `list_sessions_readonly` returns newest-first; reverse so oldest comes first.
+    overviews.reverse();
+    let scanned_sessions = overviews.len();
+    let now = now_ms();
+
+    let mut protected_active_sessions = 0usize;
+    let mut eligible: Vec<StoredSessionOverview> = Vec::new();
+    for item in overviews {
+        if item.status == SessionStatus::Active {
+            protected_active_sessions += 1;
+        } else {
+            eligible.push(item);
+        }
+    }
+
+    let mut prune_flags = vec![false; eligible.len()];
+    if let Some(max_age_ms) = opts.max_age_ms {
+        for (idx, item) in eligible.iter().enumerate() {
+            let age_ms = if item.started_at_ms > 0 {
+                now.saturating_sub(item.started_at_ms)
+            } else {
+                u64::MAX
+            };
+            if age_ms > max_age_ms {
+                prune_flags[idx] = true;
+            }
+        }
+    }
+
+    if let Some(max_sessions) = opts.max_sessions {
+        let mut remaining_eligible = prune_flags.iter().filter(|&&p| !p).count();
+        for flag in &mut prune_flags {
+            if protected_active_sessions + remaining_eligible <= max_sessions {
+                break;
+            }
+            if !*flag {
+                *flag = true;
+                remaining_eligible -= 1;
+            }
+        }
+    }
+
+    let mut pruned_session_ids = Vec::new();
+    let mut pruned_events = 0u64;
+    for (item, prune) in eligible.into_iter().zip(prune_flags) {
+        if prune {
+            pruned_events = pruned_events.saturating_add(item.event_count);
+            pruned_session_ids.push(item.session_id);
+        }
+    }
+    let remaining_sessions = scanned_sessions.saturating_sub(pruned_session_ids.len());
+
+    let mut vacuumed = false;
+    if !opts.dry_run && (!pruned_session_ids.is_empty() || opts.vacuum) {
+        let mut conn = Connection::open(path)?;
+        configure(&conn)?;
+        if !pruned_session_ids.is_empty() {
+            let tx = conn.transaction()?;
+            for id in &pruned_session_ids {
+                tx.execute("DELETE FROM events WHERE session_id=?1", [id])?;
+                tx.execute("DELETE FROM session_runtime WHERE session_id=?1", [id])?;
+                tx.execute("DELETE FROM sessions WHERE id=?1", [id])?;
+            }
+            tx.commit()?;
+        }
+        if opts.vacuum && protected_active_sessions == 0 {
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")?;
+            vacuumed = true;
+        }
+    }
+
+    let bytes_after = if opts.dry_run {
+        bytes_before
+    } else {
+        sqlite_family_bytes(path)
+    };
+
+    Ok(GcReport {
+        dry_run: opts.dry_run,
+        scanned_sessions,
+        protected_active_sessions,
+        pruned_session_ids,
+        pruned_events,
+        remaining_sessions,
+        vacuumed,
+        bytes_before,
+        bytes_after,
+    })
 }
 
 /// Apply an export privacy profile and scrub an archive.
 pub fn export_archive_with_profile(
+    manifest: TapeManifest,
+    events: Vec<EventEnvelope>,
+    profile: ExportProfile,
+) -> Result<(TapeArchive, ExportReviewReport), CoreError> {
+    export_archive_with_profile_and_rules(manifest, events, profile, &[])
+}
+
+/// Apply an export privacy profile and scrub an archive using built-in + custom redaction rules.
+pub fn export_archive_with_profile_and_rules(
     mut manifest: TapeManifest,
     mut events: Vec<EventEnvelope>,
     profile: ExportProfile,
+    custom_rules: &[CustomRule],
 ) -> Result<(TapeArchive, ExportReviewReport), CoreError> {
     let id = manifest.session_id.clone();
     events.sort_by_key(|e| (e.hlc, e.seq));
@@ -626,7 +944,7 @@ pub fn export_archive_with_profile(
         }
         keep
     });
-    let mut scrubber = Scrubber::new();
+    let mut scrubber = Scrubber::with_custom_rules(custom_rules)?;
     // Reassemble each channel before scrubbing so secrets split across events are detected.
     for channel in [
         StreamChannel::Stdin,
@@ -710,7 +1028,15 @@ pub fn export_archive_with_profile(
         .redaction
         .redacted_count
         .saturating_add(scrubber.redacted_count());
-    manifest.redaction.ruleset_version = RULESET_VERSION.into();
+    if !custom_rules.is_empty() || manifest.redaction.ruleset_version.is_empty() {
+        manifest.redaction.ruleset_version = scrubber.ruleset_version().to_string();
+    } else if !manifest
+        .redaction
+        .ruleset_version
+        .starts_with(RULESET_VERSION)
+    {
+        manifest.redaction.ruleset_version = RULESET_VERSION.into();
+    }
     if profile == ExportProfile::TraceOnly {
         manifest.extensions.clear();
     } else if profile == ExportProfile::DiffOnly {

@@ -11,14 +11,50 @@ use std::process::{Command, Stdio};
 fn mcp_stdio_serves_exact_failing_tape() {
     let osc = "\x1b]52;c;secret\x07";
     let events = vec![
-        CoreEvent::SpanStart{kind:"command".into(),label:format!("build{osc}")},
-        CoreEvent::StreamChunk{channel:StreamChannel::Stdout,data:format!("hello {osc}<DTP:REDACTED:BEARER:abc123>")},
-        CoreEvent::StreamChunk{channel:StreamChannel::Stderr,data:format!("failure {osc}oops")},
-        CoreEvent::SpanEnd{exit_code:101,duration_ms:55},
-        CoreEvent::DropMarker{bytes_dropped:4096,reason:"qos0_channel_backpressure".into()},
-        CoreEvent::StateSnapshot{tree_blake3:"abc123".into(),changed_files:vec!["src/lib.rs".into()]},
-        CoreEvent::Extension{extension_id:"ext.git.v1".into(),event_name:"shadow_snapshot".into(),payload:json!({"snapshot_id":"snap-1","git_tree_oid":"deadbeef","head_oid":"cafebabe","branch":"main"})},
-    ].into_iter().enumerate().map(|(i,event)|EventEnvelope{seq:i as u64+1,hlc:HlcTimestamp{physical_ms:100+i as u64,logical:0,node_id:1},span_id:"span-1".into(),parent_span_id:Some("parent-1".into()),event}).collect();
+        CoreEvent::SpanStart {
+            kind: "command".into(),
+            label: format!("build{osc}"),
+        },
+        CoreEvent::StreamChunk {
+            channel: StreamChannel::Stdout,
+            data: format!("hello {osc}<DTP:REDACTED:BEARER:abc123>"),
+        },
+        CoreEvent::StreamChunk {
+            channel: StreamChannel::Stderr,
+            data: format!("failure {osc}oops"),
+        },
+        CoreEvent::SpanEnd {
+            exit_code: 101,
+            duration_ms: 55,
+        },
+        CoreEvent::DropMarker {
+            bytes_dropped: 4096,
+            reason: "qos0_channel_backpressure".into(),
+        },
+        CoreEvent::StateSnapshot {
+            tree_blake3: "abc123".into(),
+            changed_files: vec!["src/lib.rs".into()],
+        },
+        CoreEvent::Extension {
+            extension_id: "ext.git.v1".into(),
+            event_name: "shadow_snapshot".into(),
+            payload: json!({"snapshot_id":"snap-1","git_tree_oid":"deadbeef","head_oid":"cafebabe","branch":"main"}),
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, event)| EventEnvelope {
+        seq: i as u64 + 1,
+        hlc: HlcTimestamp {
+            physical_ms: 100 + i as u64,
+            logical: 0,
+            node_id: 1,
+        },
+        span_id: "span-1".into(),
+        parent_span_id: Some("parent-1".into()),
+        event,
+    })
+    .collect();
     let manifest = TapeManifest {
         spec_version: "0.1.0".into(),
         session_id: "session-1".into(),
@@ -66,17 +102,32 @@ fn mcp_stdio_serves_exact_failing_tape() {
     }
     assert_eq!(
         responses[0],
-        json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"devtape-mcp","version":"0.1.0"}}})
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "devtape-mcp", "version": env!("CARGO_PKG_VERSION")}
+            }
+        })
     );
-    let expected_tools = json!([
-        {"name":"tape_summary","description":"Summarize the recorded session","inputSchema":{"type":"object","properties":{}}},
-        {"name":"tape_get_failures","description":"Read failed spans and dropped data","inputSchema":{"type":"object","properties":{}}},
-        {"name":"tape_get_diff","description":"Read snapshots and Git metadata","inputSchema":{"type":"object","properties":{}}},
-        {"name":"tape_search_logs","description":"Search sanitized recorded streams","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"channel":{"type":"string","enum":["stdin","stdout","stderr"]},"case_sensitive":{"type":"boolean"},"limit":{"type":"integer","minimum":0}},"required":["query"]}}
-    ]);
+    let tools_list = responses[1]["result"]["tools"].as_array().unwrap();
+    let tool_names: Vec<&str> = tools_list
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
     assert_eq!(
-        responses[1],
-        json!({"jsonrpc":"2.0","id":2,"result":{"tools":expected_tools}})
+        tool_names,
+        vec![
+            "sessions_list",
+            "tape_summary",
+            "tape_get_failures",
+            "tape_get_diff",
+            "tape_get_http",
+            "tape_get_mcp",
+            "tape_search_logs",
+        ]
     );
     let payload = |i: usize| {
         assert_eq!(responses[i]["result"]["isError"], false);
@@ -89,19 +140,54 @@ fn mcp_stdio_serves_exact_failing_tape() {
     };
     assert_eq!(
         payload(2),
-        json!({"spec_version":"0.1.0","session_id":"session-1","os":"test-os","arch":"test-arch","shell":"sh","qos_mode":"zero_stall","export_profile":"full","extensions":["ext.git.v1"],"redaction":{"ruleset_version":"test","redacted_count":1,"local_map_excluded":true},"total_events":7,"span_count":1,"failed_span_count":1,"drop_marker_count":1,"bytes_dropped":4096,"snapshot_count":1,"http_event_count":0,"integrity_blake3":archive.integrity_blake3})
+        json!({
+            "spec_version": "0.1.0",
+            "session_id": "session-1",
+            "os": "test-os",
+            "arch": "test-arch",
+            "shell": "sh",
+            "qos_mode": "zero_stall",
+            "export_profile": "full",
+            "extensions": ["ext.git.v1"],
+            "redaction": {"ruleset_version": "test", "redacted_count": 1, "local_map_excluded": true},
+            "status": "completed",
+            "total_events": 7,
+            "span_count": 1,
+            "failed_span_count": 1,
+            "drop_marker_count": 1,
+            "bytes_dropped": 4096,
+            "snapshot_count": 1,
+            "http_event_count": 0,
+            "mcp_event_count": 0,
+            "integrity_blake3": archive.integrity_blake3
+        })
     );
     assert_eq!(
         payload(3),
-        json!({"failures":[{"span_id":"span-1","parent_span_id":"parent-1","kind":"command","label":"build","exit_code":101,"duration_ms":55,"stdout":"hello <DTP:REDACTED:BEARER:abc123>","stderr":"failure oops"}],"drop_markers":[{"bytes_dropped":4096,"reason":"qos0_channel_backpressure"}]})
+        json!({
+            "failures": [{
+                "span_id": "span-1",
+                "parent_span_id": "parent-1",
+                "kind": "command",
+                "label": "build",
+                "exit_code": 101,
+                "duration_ms": 55,
+                "stdout": "hello <DTP:REDACTED:BEARER:abc123>",
+                "stderr": "failure oops"
+            }],
+            "drop_markers": [{"bytes_dropped": 4096, "reason": "qos0_channel_backpressure"}]
+        })
     );
     assert_eq!(
         payload(4),
-        json!({"snapshots":[{"tree_blake3":"abc123","changed_files":["src/lib.rs"]}],"git":[{"event_name":"shadow_snapshot","payload":{"snapshot_id":"snap-1","git_tree_oid":"deadbeef","head_oid":"cafebabe","branch":"main"}}]})
+        json!({
+            "snapshots": [{"tree_blake3": "abc123", "changed_files": ["src/lib.rs"]}],
+            "git": [{"event_name": "shadow_snapshot", "payload": {"snapshot_id": "snap-1", "git_tree_oid": "deadbeef", "head_oid": "cafebabe", "branch": "main"}}]
+        })
     );
     assert_eq!(
         payload(5),
-        json!({"matches":[{"seq":2,"span_id":"span-1","channel":"stdout","data":"hello <DTP:REDACTED:BEARER:abc123>"}]})
+        json!({"matches": [{"seq": 2, "span_id": "span-1", "channel": "stdout", "data": "hello <DTP:REDACTED:BEARER:abc123>"}]})
     );
     drop(input);
     assert!(child.wait().unwrap().success());

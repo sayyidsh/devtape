@@ -13,6 +13,7 @@ categories.workspace = true
 [dependencies]
 blake3.workspace = true
 regex.workspace = true
+thiserror.workspace = true
 
 [[bench]]
 name = "scrub_bench"

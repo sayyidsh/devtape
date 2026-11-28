@@ -4,14 +4,16 @@ mod ci;
 
 use clap::{Parser, Subcommand};
 use devtape_pty::{PtyRecorder, RecordConfig};
-use devtape_scrub::{OverlapScrubber, RULESET_VERSION};
+use devtape_scrub::{CustomRule, OverlapScrubber, ScrubConfig, Scrubber, RULESET_VERSION};
 use dtp_codec::{
     CoreEvent, EventEnvelope, ExportProfile, HlcTimestamp, QosMode, RedactionAttestation,
     StreamChannel, TapeArchive, TapeManifest,
 };
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 #[derive(Parser)]
 #[command(
@@ -32,10 +34,35 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         port: u16,
     },
-    /// Serve read-only MCP tools for a tape over stdio.
+    /// Serve read-only MCP tools over stdio for a .tape archive or live SQLite WAL store.
     Mcp {
+        /// Path to a .tape archive (required unless --live is set).
         #[arg(long)]
-        tape: PathBuf,
+        tape: Option<PathBuf>,
+        /// Query active and stored sessions directly from the SQLite WAL database read-only.
+        #[arg(long)]
+        live: bool,
+        /// Default session ID to inspect in --live mode (defaults to latest active/stored session).
+        #[arg(long)]
+        session: Option<String>,
+        /// SQLite session database path for --live mode.
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// Proxy an MCP stdio server while capturing scrubbed ext.mcp.v1 exchanges.
+    McpProxy {
+        /// Logical MCP server name recorded in ext.mcp.v1 events.
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional JSONL file path to write captured McpTraceRecord entries.
+        #[arg(long)]
+        trace_out: Option<PathBuf>,
+        /// Optional .devtape.toml custom redaction config file.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Child MCP server command and arguments.
+        #[arg(required = true, trailing_var_arg = true)]
+        cmd: Vec<String>,
     },
     /// Record an interactive shell or command inside a zero-stall DTP v0.1 PTY session.
     Record {
@@ -51,9 +78,15 @@ enum Commands {
         /// Maximum in-memory channel buffer in bytes before QoS-0 drops excess bursts.
         #[arg(long, default_value_t = devtape_pty::DEFAULT_MAX_BUFFER_BYTES)]
         max_buffer_bytes: usize,
-        /// Capture HTTP exchanges using a child-only loopback proxy.
+        /// Capture HTTP/HTTPS exchanges using a child-only loopback proxy.
         #[arg(long)]
         net: bool,
+        /// Capture child MCP stdio proxy exchanges (ext.mcp.v1) via DTP_MCP_TRACE_DIR.
+        #[arg(long)]
+        mcp: bool,
+        /// Optional .devtape.toml custom redaction config file (auto-discovered if omitted).
+        #[arg(long)]
+        config: Option<PathBuf>,
         /// Command and arguments to execute inside the PTY (defaults to $SHELL).
         #[arg(trailing_var_arg = true)]
         cmd: Vec<String>,
@@ -75,7 +108,7 @@ enum Commands {
         /// Follow the session live as new events are committed to SQLite WAL.
         #[arg(short, long)]
         follow: bool,
-        /// Filter event stream: all, pty, http, or git.
+        /// Filter event stream: all, pty, http, git, or mcp.
         #[arg(long, default_value = "all")]
         filter: String,
         /// Emit newline-delimited JSON event envelopes.
@@ -110,6 +143,27 @@ enum Commands {
         #[arg(long)]
         db: Option<PathBuf>,
     },
+    /// Prune completed/stale sessions from the SQLite WAL store while protecting active recordings.
+    Gc {
+        /// Prune non-active sessions older than this duration (e.g. 30s, 15m, 24h, 7d).
+        #[arg(long)]
+        max_age: Option<String>,
+        /// Keep at most N sessions total (active sessions are always protected).
+        #[arg(long)]
+        max_sessions: Option<usize>,
+        /// Preview sessions that would be pruned without modifying SQLite.
+        #[arg(long)]
+        dry_run: bool,
+        /// Checkpoint WAL and VACUUM SQLite after pruning when no active sessions exist.
+        #[arg(long)]
+        vacuum: bool,
+        /// Emit machine-readable JSON report.
+        #[arg(long)]
+        json: bool,
+        /// SQLite session database path.
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
     /// Export a stored session with a privacy profile.
     Export {
         session_id: String,
@@ -119,6 +173,8 @@ enum Commands {
         format: String,
         #[arg(long)]
         review: bool,
+        #[arg(long)]
+        config: Option<PathBuf>,
         #[arg(long)]
         db: Option<PathBuf>,
         #[arg(long)]
@@ -153,7 +209,11 @@ enum Commands {
     /// Check the local recording environment.
     Doctor,
     /// Read stdin through the sliding-window secret scrubber and print the sanitized output.
-    ScrubCheck,
+    ScrubCheck {
+        /// Optional .devtape.toml custom redaction config file (auto-discovered if omitted).
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
 }
 
 fn parse_qos_mode(raw: &str) -> Result<QosMode, String> {
@@ -166,11 +226,112 @@ fn parse_qos_mode(raw: &str) -> Result<QosMode, String> {
     }
 }
 
+fn parse_duration_ms(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("duration cannot be empty".into());
+    }
+    let split = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let (num_str, unit_str) = trimmed.split_at(split);
+    let value: u64 = num_str
+        .parse()
+        .map_err(|_| format!("invalid duration number in '{raw}'"))?;
+    let multiplier_ms: u64 = match unit_str.trim().to_ascii_lowercase().as_str() {
+        "ms" => 1,
+        "" | "s" | "sec" | "secs" => 1_000,
+        "m" | "min" | "mins" => 60 * 1_000,
+        "h" | "hr" | "hrs" => 60 * 60 * 1_000,
+        "d" | "day" | "days" => 24 * 60 * 60 * 1_000,
+        "w" | "wk" | "wks" => 7 * 24 * 60 * 60 * 1_000,
+        other => {
+            return Err(format!(
+                "unsupported duration unit '{other}' in '{raw}' (expected ms, s, m, h, d, or w)"
+            ))
+        }
+    };
+    value
+        .checked_mul(multiplier_ms)
+        .ok_or_else(|| format!("duration overflow in '{raw}'"))
+}
+
+fn load_custom_rules(
+    explicit: Option<&Path>,
+) -> Result<Vec<CustomRule>, Box<dyn std::error::Error>> {
+    if let Some(path) = explicit {
+        return Ok(ScrubConfig::from_path(path)?.rules);
+    }
+    let cwd = std::env::current_dir()?;
+    if let Some((_, cfg)) = ScrubConfig::discover(&cwd)? {
+        return Ok(cfg.rules);
+    }
+    Ok(Vec::new())
+}
+
+fn scrub_json_with(v: &mut serde_json::Value, s: &mut Scrubber) {
+    match v {
+        serde_json::Value::String(x) => *x = s.scrub_str(x),
+        serde_json::Value::Array(a) => {
+            for item in a {
+                scrub_json_with(item, s);
+            }
+        }
+        serde_json::Value::Object(o) => {
+            let old = std::mem::take(o);
+            for (k, mut val) in old {
+                scrub_json_with(&mut val, s);
+                o.insert(s.scrub_str(&k), val);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn resolve_db_path(explicit: Option<PathBuf>) -> io::Result<PathBuf> {
     if let Some(path) = explicit.or_else(|| std::env::var_os("DEVTAPE_DB").map(PathBuf::from)) {
         return Ok(path);
     }
     Ok(std::env::current_dir()?.join(".devtape/sessions.db"))
+}
+
+fn status_label(status: devtape_core::SessionStatus) -> &'static str {
+    match status {
+        devtape_core::SessionStatus::Active => "active",
+        devtape_core::SessionStatus::Stale => "stale",
+        devtape_core::SessionStatus::Completed => "completed",
+    }
+}
+
+struct LiveWalMcpBackend {
+    db_path: PathBuf,
+    default_session: Option<String>,
+}
+
+impl devtape_mcp::McpBackend for LiveWalMcpBackend {
+    fn list_sessions(&self) -> Result<Vec<devtape_mcp::McpSessionInfo>, String> {
+        let items = devtape_core::list_sessions_readonly(&self.db_path, 3_000)
+            .map_err(|e| e.to_string())?;
+        Ok(items
+            .into_iter()
+            .map(|item| devtape_mcp::McpSessionInfo {
+                session_id: item.session_id,
+                status: status_label(item.status).to_string(),
+                command: item.command,
+                started_at_ms: item.started_at_ms,
+                elapsed_ms: item.elapsed_ms,
+                event_count: item.event_count,
+                redacted_count: item.redacted_count,
+            })
+            .collect())
+    }
+
+    fn load_session(&self, session_id: Option<&str>) -> Result<(TapeArchive, String), String> {
+        let wanted = session_id.or(self.default_session.as_deref());
+        let (archive, status) = devtape_core::load_session_readonly(&self.db_path, wanted, 3_000)
+            .map_err(|e| e.to_string())?;
+        Ok((archive, status_label(status).to_string()))
+    }
 }
 
 fn event_matches_filter(event: &CoreEvent, filter: devtape_core::StreamFilter) -> bool {
@@ -199,6 +360,10 @@ fn event_matches_filter(event: &CoreEvent, filter: devtape_core::StreamFilter) -
                     CoreEvent::Extension { extension_id, .. } if extension_id == "ext.git.v1"
                 )
         }
+        devtape_core::StreamFilter::Mcp => matches!(
+            event,
+            CoreEvent::Extension { extension_id, .. } if extension_id == "ext.mcp.v1"
+        ),
     }
 }
 
@@ -315,6 +480,7 @@ async fn run_tail(
                     } if filter != devtape_core::StreamFilter::All
                         || extension_id == "ext.http.v1"
                         || extension_id == "ext.git.v1"
+                        || extension_id == "ext.mcp.v1"
                         || extension_id == "ext.ci.v1" =>
                     {
                         println!("[{extension_id}:{event_name}] {payload}");
@@ -353,6 +519,194 @@ async fn run_tail(
             }
         }
     }
+    Ok(())
+}
+
+fn run_mcp_proxy(
+    name: Option<String>,
+    trace_out: Option<PathBuf>,
+    config: Option<PathBuf>,
+    cmd: Vec<String>,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let custom_rules = load_custom_rules(config.as_deref())?;
+    let server_label = name.unwrap_or_else(|| {
+        Path::new(&cmd[0])
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("mcp-server")
+            .to_string()
+    });
+    let session = devtape_mcp::McpProxySession::new(server_label, &custom_rules)?;
+    let state = Arc::new(Mutex::new((
+        session,
+        Vec::<devtape_mcp::McpTraceRecord>::new(),
+    )));
+
+    let mut child = Command::new(&cmd[0])
+        .args(&cmd[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+
+    let mut child_stdin = child.stdin.take().ok_or("missing child stdin")?;
+    let child_stdout = child.stdout.take().ok_or("missing child stdout")?;
+
+    let state_in = Arc::clone(&state);
+    let stdin_thread = std::thread::Builder::new()
+        .name("devtape-mcp-proxy-stdin".into())
+        .spawn(move || -> io::Result<()> {
+            let mut reader = BufReader::new(io::stdin());
+            while let Some((raw, body)) = devtape_mcp::read_mcp_wire_message(&mut reader)? {
+                if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&body) {
+                    if let Ok(mut guard) = state_in.lock() {
+                        let notes = guard.0.observe_client_json(&json_val);
+                        guard.1.extend(notes);
+                    }
+                }
+                if let Err(e) = child_stdin
+                    .write_all(&raw)
+                    .and_then(|()| child_stdin.flush())
+                {
+                    if e.kind() == io::ErrorKind::BrokenPipe {
+                        break;
+                    }
+                    return Err(e);
+                }
+            }
+            Ok(())
+        })?;
+
+    let state_out = Arc::clone(&state);
+    let stdout_thread = std::thread::Builder::new()
+        .name("devtape-mcp-proxy-stdout".into())
+        .spawn(move || -> io::Result<()> {
+            let mut reader = BufReader::new(child_stdout);
+            let mut out = io::stdout();
+            while let Some((raw, body)) = devtape_mcp::read_mcp_wire_message(&mut reader)? {
+                out.write_all(&raw)?;
+                out.flush()?;
+                if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&body) {
+                    if let Ok(mut guard) = state_out.lock() {
+                        let records = guard.0.observe_server_json(&json_val);
+                        guard.1.extend(records);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+
+    stdout_thread
+        .join()
+        .map_err(|_| "MCP proxy stdout thread panicked")??;
+    let exit_status = child.wait()?;
+    if stdin_thread.is_finished() {
+        stdin_thread
+            .join()
+            .map_err(|_| "MCP proxy stdin thread panicked")??;
+    }
+
+    let records = {
+        let mut guard = state.lock().map_err(|e| e.to_string())?;
+        let unresolved = guard.0.finish_unresolved();
+        guard.1.extend(unresolved);
+        guard.1.sort_by_key(|r| r.hlc);
+        std::mem::take(&mut guard.1)
+    };
+
+    let mut serialized = Vec::new();
+    for rec in &records {
+        serialized.extend_from_slice(&serde_json::to_vec(rec)?);
+        serialized.push(b'\n');
+    }
+
+    if let Some(path) = trace_out {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, &serialized)?;
+    }
+    if let Some(dir) = std::env::var_os("DTP_MCP_TRACE_DIR") {
+        let dir_path = PathBuf::from(dir);
+        if dir_path.is_dir() && !records.is_empty() {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let trace_file = dir_path.join(format!("mcp-{}-{nanos}.jsonl", std::process::id()));
+            fs::write(trace_file, &serialized)?;
+        }
+    }
+
+    Ok(exit_status.code().unwrap_or(1))
+}
+
+fn load_mcp_trace_dir(
+    dir: &Path,
+) -> Result<Vec<devtape_mcp::McpTraceRecord>, Box<dyn std::error::Error>> {
+    let mut records = Vec::new();
+    if !dir.is_dir() {
+        return Ok(records);
+    }
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(|res| res.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+        .collect();
+    paths.sort();
+    for path in paths {
+        let content = fs::read_to_string(path)?;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                records.push(serde_json::from_str::<devtape_mcp::McpTraceRecord>(
+                    trimmed,
+                )?);
+            }
+        }
+    }
+    records.sort_by_key(|r| r.hlc);
+    Ok(records)
+}
+
+fn merge_timed_events(
+    archive: &mut TapeArchive,
+    timed: Vec<(HlcTimestamp, CoreEvent)>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if timed.is_empty() {
+        return Ok(());
+    }
+    let mut events = std::mem::take(&mut archive.events);
+    let mut end = events.pop().ok_or("missing session end")?;
+    let root = events.first().ok_or("missing session start")?;
+    let span_id = root.span_id.clone();
+    let parent_span_id = root.parent_span_id.clone();
+    for (hlc, event) in timed {
+        events.push(EventEnvelope {
+            seq: 0,
+            hlc,
+            span_id: span_id.clone(),
+            parent_span_id: parent_span_id.clone(),
+            event,
+        });
+    }
+    if events.len() > 2 {
+        events[2..].sort_by_key(|e| e.hlc);
+    }
+    let mut clock = events[0].hlc;
+    for (index, event) in events.iter_mut().enumerate() {
+        event.seq = index as u64 + 1;
+        if index > 0 {
+            clock.merge(event.hlc, event.hlc.physical_ms);
+            event.hlc = clock;
+        }
+    }
+    end.seq = events.len() as u64 + 1;
+    end.hlc = clock.merge(end.hlc, end.hlc.physical_ms);
+    if let CoreEvent::SessionEnd { total_events, .. } = &mut end.event {
+        *total_events = end.seq;
+    }
+    events.push(end);
+    *archive = TapeArchive::new(archive.manifest.clone(), events)?;
     Ok(())
 }
 
@@ -423,6 +777,36 @@ fn open_store(
     }
 }
 
+struct ScopedTempDir(PathBuf);
+
+impl ScopedTempDir {
+    fn new(prefix: &str) -> io::Result<Self> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir)?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScopedTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 struct StoreSink(devtape_core::SessionStore);
 
 impl devtape_pty::RecordSink for StoreSink {
@@ -457,9 +841,36 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             println!("http://{}", viewer.local_addr()?);
             viewer.serve().await?;
         }
-        Commands::Mcp { tape } => {
-            let archive = TapeArchive::decode(&fs::read(tape)?)?;
-            devtape_mcp::serve(&archive, io::stdin().lock(), io::stdout().lock())?;
+        Commands::Mcp {
+            tape,
+            live,
+            session,
+            db,
+        } => {
+            if live && tape.is_some() {
+                return Err("cannot specify both --live and --tape".into());
+            }
+            if live {
+                let db_path = resolve_db_path(db)?;
+                let backend = LiveWalMcpBackend {
+                    db_path,
+                    default_session: session,
+                };
+                devtape_mcp::serve_backend(&backend, io::stdin().lock(), io::stdout().lock())?;
+            } else {
+                let tape_path = tape.ok_or("specify --tape <PATH> or --live")?;
+                let archive = TapeArchive::decode(&fs::read(tape_path)?)?;
+                devtape_mcp::serve(&archive, io::stdin().lock(), io::stdout().lock())?;
+            }
+        }
+        Commands::McpProxy {
+            name,
+            trace_out,
+            config,
+            cmd,
+        } => {
+            let code = run_mcp_proxy(name, trace_out, config, cmd)?;
+            status = std::process::ExitCode::from(u8::try_from(code).unwrap_or(1));
         }
         Commands::Record {
             out,
@@ -467,70 +878,91 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             qos,
             max_buffer_bytes,
             net,
+            mcp,
+            config,
             cmd,
         } => {
             let qos_mode = parse_qos_mode(&qos)?;
+            let custom_rules = load_custom_rules(config.as_deref())?;
             let store = open_store(db)?;
             let proxy = if net {
                 Some(devtape_net::Proxy::start().await?)
             } else {
                 None
             };
-            let config = RecordConfig {
-                sink: Some(std::sync::Arc::new(StoreSink(store.clone()))),
-                extra_env: proxy
-                    .as_ref()
-                    .map(|p| p.child_env_vars())
-                    .unwrap_or_default(),
+            let mcp_trace_dir = if mcp {
+                Some(ScopedTempDir::new("devtape-mcp-trace")?)
+            } else {
+                None
+            };
+            let mut extra_env = proxy
+                .as_ref()
+                .map(|p| p.child_env_vars())
+                .unwrap_or_default();
+            if let Some(ref dir) = mcp_trace_dir {
+                extra_env.push((
+                    "DTP_MCP_TRACE_DIR".into(),
+                    dir.path().to_string_lossy().into_owned(),
+                ));
+            }
+            let rec_config = RecordConfig {
+                sink: Some(Arc::new(StoreSink(store.clone()))),
+                extra_env,
                 command: cmd,
                 interactive_stdin: std::io::IsTerminal::is_terminal(&std::io::stdin()),
                 qos_mode,
                 max_buffer_bytes,
+                custom_rules: custom_rules.clone(),
                 ..RecordConfig::default()
             };
-            let mut outcome = PtyRecorder::record(config).await?;
+            let mut outcome = PtyRecorder::record(rec_config).await?;
+            let mut timed_extensions: Vec<(HlcTimestamp, CoreEvent)> = Vec::new();
             if let Some(proxy) = proxy {
                 let captured = proxy.shutdown().await?;
-                let mut events = outcome.archive.events;
-                let mut end = events.pop().ok_or("missing session end")?;
-                let root = events.first().ok_or("missing session start")?;
-                let span_id = root.span_id.clone();
-                let parent_span_id = root.parent_span_id.clone();
-                for capture in captured.events {
-                    events.push(EventEnvelope {
-                        seq: 0,
-                        hlc: capture.hlc,
-                        span_id: span_id.clone(),
-                        parent_span_id: parent_span_id.clone(),
-                        event: capture.event,
-                    });
-                }
-                // Keep lifecycle start first; order concurrent observations by their clocks.
-                events[2..].sort_by_key(|e| e.hlc);
-                let mut clock = events[0].hlc;
-                for (index, event) in events.iter_mut().enumerate() {
-                    event.seq = index as u64 + 1;
-                    if index > 0 {
-                        clock.merge(event.hlc, event.hlc.physical_ms);
-                        event.hlc = clock;
+                let mut custom_scrubber = Scrubber::with_custom_rules(&custom_rules)?;
+                for mut capture in captured.events {
+                    if !custom_rules.is_empty() {
+                        if let CoreEvent::Extension { payload, .. } = &mut capture.event {
+                            scrub_json_with(payload, &mut custom_scrubber);
+                        }
                     }
+                    timed_extensions.push((capture.hlc, capture.event));
                 }
-                end.seq = events.len() as u64 + 1;
-                end.hlc = clock.merge(end.hlc, end.hlc.physical_ms);
-                if let CoreEvent::SessionEnd { total_events, .. } = &mut end.event {
-                    *total_events = end.seq;
-                }
-                events.push(end);
                 outcome
                     .archive
                     .manifest
                     .extensions
                     .push("ext.http.v1".into());
-                outcome.archive.manifest.redaction.redacted_count += captured.redacted_count;
-                outcome.archive = TapeArchive::new(outcome.archive.manifest, events)?;
+                outcome.archive.manifest.redaction.redacted_count +=
+                    captured.redacted_count + custom_scrubber.redacted_count();
             }
+            if let Some(dir) = mcp_trace_dir {
+                let mcp_records = load_mcp_trace_dir(dir.path())?;
+                if !mcp_records.is_empty() {
+                    let mut custom_scrubber = Scrubber::with_custom_rules(&custom_rules)?;
+                    let mut mcp_redacted = 0u64;
+                    for mut rec in mcp_records {
+                        mcp_redacted = mcp_redacted.saturating_add(rec.redacted_count);
+                        if !custom_rules.is_empty() {
+                            if let CoreEvent::Extension { payload, .. } = &mut rec.event {
+                                scrub_json_with(payload, &mut custom_scrubber);
+                            }
+                        }
+                        timed_extensions.push((rec.hlc, rec.event));
+                    }
+                    outcome
+                        .archive
+                        .manifest
+                        .extensions
+                        .push("ext.mcp.v1".into());
+                    outcome.archive.manifest.redaction.redacted_count +=
+                        mcp_redacted + custom_scrubber.redacted_count();
+                }
+            }
+            merge_timed_events(&mut outcome.archive, timed_extensions)?;
+
             let cwd = std::env::current_dir()?;
-            let is_repo = std::process::Command::new("git")
+            let is_repo = Command::new("git")
                 .arg("-C")
                 .arg(&cwd)
                 .args(["rev-parse", "--show-toplevel"])
@@ -540,7 +972,7 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             if is_repo {
                 match devtape_git::GitSnapshotEngine::create_snapshot(&cwd, Some("record")) {
                     Ok(mut snapshot) => {
-                        let mut path_scrubber = devtape_scrub::Scrubber::new();
+                        let mut path_scrubber = Scrubber::with_custom_rules(&custom_rules)?;
                         snapshot.changed_files = snapshot
                             .changed_files
                             .into_iter()
@@ -587,10 +1019,18 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                     }
                 }
             }
-            if let Some((payload, redacted_count)) =
+            if let Some((mut payload, redacted_count)) =
                 ci::github_context(|key| std::env::var(key).ok(), outcome.exit_code)
             {
-                outcome.archive = ci::append_context(outcome.archive, payload, redacted_count)?;
+                let mut custom_scrubber = Scrubber::with_custom_rules(&custom_rules)?;
+                if !custom_rules.is_empty() {
+                    scrub_json_with(&mut payload, &mut custom_scrubber);
+                }
+                outcome.archive = ci::append_context(
+                    outcome.archive,
+                    payload,
+                    redacted_count + custom_scrubber.redacted_count(),
+                )?;
             }
             store.store_archive(&outcome.archive)?;
             store.close()?;
@@ -615,15 +1055,10 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             } else {
                 println!("SESSION ID\tSTATUS\tELAPSED MS\tEVENTS\tCOMMAND");
                 for item in sessions {
-                    let status_str = match item.status {
-                        devtape_core::SessionStatus::Active => "active",
-                        devtape_core::SessionStatus::Stale => "stale",
-                        devtape_core::SessionStatus::Completed => "completed",
-                    };
                     println!(
                         "{}\t{}\t{}\t{}\t{}",
                         item.session_id,
-                        status_str,
+                        status_label(item.status),
                         item.elapsed_ms,
                         item.event_count,
                         item.command
@@ -709,11 +1144,49 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string_pretty(&store.sessions()?)?);
             store.close()?;
         }
+        Commands::Gc {
+            max_age,
+            max_sessions,
+            dry_run,
+            vacuum,
+            json,
+            db,
+        } => {
+            let max_age_ms = max_age.as_deref().map(parse_duration_ms).transpose()?;
+            let path = resolve_db_path(db)?;
+            let report = devtape_core::gc_sessions(
+                &path,
+                &devtape_core::GcOptions {
+                    max_age_ms,
+                    max_sessions,
+                    dry_run,
+                    vacuum,
+                    stale_threshold_ms: 3_000,
+                },
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "DevTape GC{}: scanned={} protected_active={} pruned={} ({} events) remaining={} vacuumed={} bytes={} -> {}",
+                    if report.dry_run { " (dry-run)" } else { "" },
+                    report.scanned_sessions,
+                    report.protected_active_sessions,
+                    report.pruned_session_ids.len(),
+                    report.pruned_events,
+                    report.remaining_sessions,
+                    report.vacuumed,
+                    report.bytes_before,
+                    report.bytes_after
+                );
+            }
+        }
         Commands::Export {
             session_id,
             profile,
             format,
             review,
+            config,
             db,
             out,
         } => {
@@ -726,16 +1199,19 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             if format != "tape" && format != "html" {
                 return Err(format!("unknown format: {format}").into());
             }
+            let custom_rules = load_custom_rules(config.as_deref())?;
             let (archive, report) = if Path::new(&session_id).is_file() {
                 let archive = TapeArchive::decode(&fs::read(&session_id)?)?;
-                devtape_core::export_archive_with_profile(
+                devtape_core::export_archive_with_profile_and_rules(
                     archive.manifest,
                     archive.events,
                     profile,
+                    &custom_rules,
                 )?
             } else {
                 let store = open_store(db)?;
-                let result = store.export_session(&session_id, profile)?;
+                let result =
+                    store.export_session_with_rules(&session_id, profile, &custom_rules)?;
                 store.close()?;
                 result
             };
@@ -861,9 +1337,7 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string_pretty(&archive)?);
         }
         Commands::Doctor => {
-            let git = std::process::Command::new("git")
-                .arg("--version")
-                .output()?;
+            let git = Command::new("git").arg("--version").output()?;
             if !git.status.success() {
                 return Err("git --version failed".into());
             }
@@ -913,16 +1387,17 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                 )?
             );
         }
-        Commands::ScrubCheck => {
+        Commands::ScrubCheck { config } => {
+            let custom_rules = load_custom_rules(config.as_deref())?;
             let mut input = String::new();
             io::stdin().read_to_string(&mut input)?;
-            let mut scrubber = OverlapScrubber::new();
+            let mut scrubber = OverlapScrubber::with_custom_rules(&custom_rules)?;
             let mut out = scrubber.push_chunk(&input);
             out.push_str(&scrubber.finish());
             print!("{out}");
             eprintln!(
                 "\n[devtape-scrub] ruleset={} redacted_count={}",
-                RULESET_VERSION,
+                scrubber.ruleset_version(),
                 scrubber.redacted_count()
             );
         }

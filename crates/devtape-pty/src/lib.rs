@@ -12,7 +12,7 @@
 //! - **Cold Path (Async Collector):** Streams chunks through `OverlapScrubber`,
 //!   stamps monotonic `HlcTimestamp` envelopes, and produces a verified `TapeArchive`.
 
-use devtape_scrub::{OverlapScrubber, Scrubber, RULESET_VERSION};
+use devtape_scrub::{CustomRule, OverlapScrubber, Scrubber};
 use dtp_codec::{
     CodecError, CoreEvent, EventEnvelope, ExportProfile, HlcTimestamp, QosMode,
     RedactionAttestation, StreamChannel, TapeArchive, TapeManifest,
@@ -45,6 +45,8 @@ pub enum PtyError {
     Codec(#[from] CodecError),
     #[error("record sink: {0}")]
     Sink(String),
+    #[error("scrub config error: {0}")]
+    ScrubConfig(#[from] devtape_scrub::ScrubConfigError),
     #[error("task join error: {0}")]
     Join(String),
 }
@@ -84,6 +86,8 @@ pub struct RecordConfig {
     pub interactive_stdin: bool,
     /// Optional watch channel for live terminal dimensions.
     pub resize_rx: Option<tokio::sync::watch::Receiver<(u16, u16)>>,
+    /// Optional project-specific redaction rules from `.devtape.toml`.
+    pub custom_rules: Vec<CustomRule>,
 }
 
 impl Default for RecordConfig {
@@ -102,6 +106,7 @@ impl Default for RecordConfig {
             simulated_stdin: None,
             interactive_stdin: false,
             resize_rx: None,
+            custom_rules: Vec::new(),
         }
     }
 }
@@ -455,7 +460,8 @@ impl PtyRecorder {
     pub async fn record(config: RecordConfig) -> Result<RecordOutcome, PtyError> {
         let start_instant = Instant::now();
         let mut clock = HlcTimestamp::now(1);
-        let mut meta_scrubber = Scrubber::new();
+        let mut meta_scrubber = Scrubber::with_custom_rules(&config.custom_rules)?;
+        let ruleset_version = meta_scrubber.ruleset_version().to_string();
 
         let cmd_vec = if config.command.is_empty() {
             default_shell_command()
@@ -679,7 +685,7 @@ impl PtyRecorder {
             export_profile: config.export_profile,
             extensions: Vec::new(),
             redaction: RedactionAttestation {
-                ruleset_version: RULESET_VERSION.into(),
+                ruleset_version,
                 redacted_count: meta_scrubber.redacted_count(),
                 local_map_excluded: true,
             },
@@ -698,8 +704,8 @@ impl PtyRecorder {
             }};
         }
         let mut seq: u64 = 1;
-        let mut stdout_scrubber = OverlapScrubber::new();
-        let mut stdin_scrubber = OverlapScrubber::new();
+        let mut stdout_scrubber = OverlapScrubber::with_custom_rules(&config.custom_rules)?;
+        let mut stdin_scrubber = OverlapScrubber::with_custom_rules(&config.custom_rules)?;
         let mut total_bytes_dropped: u64 = 0;
 
         // 1. SessionStart

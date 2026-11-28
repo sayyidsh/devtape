@@ -10,6 +10,7 @@ pub enum StreamFilter {
     Pty,
     Http,
     Git,
+    Mcp,
 }
 
 impl StreamFilter {
@@ -19,8 +20,9 @@ impl StreamFilter {
             "pty" => Ok(Self::Pty),
             "http" => Ok(Self::Http),
             "git" => Ok(Self::Git),
+            "mcp" => Ok(Self::Mcp),
             other => Err(format!(
-                "unsupported filter '{other}' (expected 'all', 'pty', 'http', or 'git')"
+                "unsupported filter '{other}' (expected 'all', 'pty', 'http', 'git', or 'mcp')"
             )),
         }
     }
@@ -35,6 +37,10 @@ impl StreamFilter {
 
     pub fn allows_git(self) -> bool {
         matches!(self, Self::All | Self::Git)
+    }
+
+    pub fn allows_mcp(self) -> bool {
+        matches!(self, Self::All | Self::Mcp)
     }
 }
 
@@ -569,6 +575,44 @@ pub fn search_archive(
                             seq: env.seq,
                             offset_ms,
                             stream: "git".into(),
+                            snippet: candidate,
+                        });
+                    }
+                }
+            }
+            CoreEvent::Extension {
+                extension_id,
+                payload,
+                ..
+            } if extension_id == "ext.mcp.v1" && filter.allows_mcp() => {
+                let mut candidates = Vec::new();
+                let server = payload.get("server").and_then(|v| v.as_str()).unwrap_or("");
+                let method = payload.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let status = payload.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(tool) = payload.get("tool_name").and_then(|v| v.as_str()) {
+                    candidates.push(format!("{server} {method}({tool}) -> {status}"));
+                } else {
+                    candidates.push(format!("{server} {method} -> {status}"));
+                }
+                for key in ["params", "response"] {
+                    if let Some(sub) = payload.get(key) {
+                        if !sub.is_null() {
+                            let rendered = serde_json::to_string(sub).unwrap_or_default();
+                            if !rendered.is_empty() {
+                                candidates.push(rendered);
+                            }
+                        }
+                    }
+                }
+                let mut seen = BTreeSet::new();
+                for candidate in candidates {
+                    if matches_query(&candidate) && seen.insert(candidate.clone()) {
+                        results.push(SearchMatch {
+                            source: source.to_string(),
+                            session_id: session_id.clone(),
+                            seq: env.seq,
+                            offset_ms,
+                            stream: "mcp".into(),
                             snippet: candidate,
                         });
                     }

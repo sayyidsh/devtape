@@ -1,6 +1,6 @@
 [package]
 name = "devtape-mcp"
-description = "Read-only JSON-RPC 2.0 MCP server over stdio for inspecting DTP v0.1 .tape archives"
+description = "Read-only JSON-RPC 2.0 MCP server and ext.mcp.v1 stdio proxy for DTP v0.1"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,5 +11,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+devtape-scrub = { version = "0.4.7", path = "../devtape-scrub" }
 dtp-codec = { version = "0.4.7", path = "../dtp-codec" }
+serde.workspace = true
 serde_json.workspace = true
