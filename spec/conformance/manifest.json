@@ -83,5 +83,10 @@
     "description": "mcp_tool_exchange_custom_scrub",
     "expected": "valid",
     "filename": "17_mcp_tool_exchange_custom_scrub.tape"
+  },
+  {
+    "description": "otlp_import_and_hybrid_scrub",
+    "expected": "valid",
+    "filename": "18_otlp_import_and_hybrid_scrub.tape"
   }
 ]

@@ -9,8 +9,8 @@ MANIFEST = json.loads((VECTORS / "manifest.json").read_text())
 
 
 def test_manifest_coverage():
-    assert len(MANIFEST) == 17
-    assert sum(v["expected"] == "valid" for v in MANIFEST) == 11
+    assert len(MANIFEST) == 18
+    assert sum(v["expected"] == "valid" for v in MANIFEST) == 12
 
 
 @pytest.mark.parametrize("vector", MANIFEST, ids=lambda v: v["filename"])
@@ -26,6 +26,13 @@ def test_conformance(vector):
             )
             assert any(
                 ev["event"].get("extension_id") == "ext.mcp.v1"
+                for ev in decoded["events"]
+            )
+        if vector["filename"] == "18_otlp_import_and_hybrid_scrub.tape":
+            assert decoded["manifest"]["extensions"] == ["ext.http.v1", "ext.otel.v1"]
+            assert decoded["manifest"]["redaction"]["redacted_count"] == 3
+            assert any(
+                ev["event"].get("extension_id") == "ext.otel.v1"
                 for ev in decoded["events"]
             )
     else:

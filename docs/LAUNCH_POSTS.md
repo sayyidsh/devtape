@@ -210,3 +210,28 @@ Thread: https://x.com/sayyid_sh/status/2125227587144159273
 > • `devtape mcp-proxy` + `record --mcp`: scrubbed `ext.mcp.v1` tool-call & latency capture
 > • `devtape replay`, `diff`, `search`, `.devtape.toml` custom redaction & `devtape gc`
 > • Viewer v2 (Timeline / HTTP / MCP / Git / CI) + offline `--format html` reports: https://sayyidsh.github.io/devtape/
+
+---
+
+## 8. v0.6.0 Live Thread Updates (Show HN & X)
+
+### Show HN follow-up
+
+Thread: https://news.ycombinator.com/item?id=50628581
+
+> DevTape v0.6.0 is live across Homebrew (`brew install sayyidsh/tap/devtape`), crates.io (`cargo install devtape-cli` / `cargo add dtp-codec`), npm (`npm i devtape-dtp-wasm` with provenance), and PyPI (`pip install devtape-dtp`), verified against 18 golden conformance vectors across Rust, WebAssembly, and Python.
+>
+> What landed in v0.6.0:
+> - Time-travel rewind v2: `devtape snapshots`, `devtape snapshot-diff`, `devtape rewind --ago 5m`, and surgical per-file/directory restore (`devtape rewind --path src/lib.rs`) while still capturing a byte-exact `pre-rewind` raw backup for `devtape undo-rewind`.
+> - Ecosystem trace importers & bidirectional asciicast interop: `devtape import` converts `asciinema` v2/v3 `.cast` files, OpenTelemetry `OTLP/JSON` traces & logs (`ext.http.v1` + `ext.otel.v1`), and standalone `mcp-proxy` JSONL logs into scrubbed, Blake3-verified `.tape` archives, and `devtape export --format asciicast` exports `OSC 52`-sanitized `.cast` files.
+> - Hybrid secret scrubber v2: expands built-in redaction to PEM private keys (including keys split across PTY chunks), database/broker URIs (`postgres`/`mysql`/`mongodb`/`redis`/`amqp`), Anthropic/Slack/GitLab/Stripe/Google tokens, uppercase `.env` secret assignments (`ENV_SECRET`), and opt-in `[entropy]` Shannon entropy scanning in `.devtape.toml`.
+
+### X follow-up
+
+Thread: https://x.com/sayyid_sh/status/2125227587144159273
+
+> DevTape v0.6.0 is out across Homebrew, crates.io, npm (`devtape-dtp-wasm`), and PyPI (`devtape-dtp`):
+> • `devtape import` (`asciinema` v2/v3 `.cast`, OpenTelemetry `OTLP/JSON`, MCP JSONL) + `export --format asciicast`
+> • `devtape snapshots`, `snapshot-diff`, `rewind --ago 5m` & selective `--path` restore (with byte-exact `undo-rewind`)
+> • Hybrid secret scrubbing v2: DB URLs, split PEM keys, `.env` secrets & opt-in `[entropy]` scanning in `.devtape.toml`
+> • 18 golden conformance vectors across Rust, WASM & Python: https://sayyidsh.github.io/devtape/

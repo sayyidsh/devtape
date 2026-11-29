@@ -1,11 +1,11 @@
 # DevTape & DTP v0.1
 
 [![CI](https://github.com/sayyidsh/devtape/actions/workflows/ci.yml/badge.svg)](https://github.com/sayyidsh/devtape/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/sayyidsh/devtape)](https://github.com/sayyidsh/devtape/releases/tag/v0.5.0)
+[![Release](https://img.shields.io/github/v/release/sayyidsh/devtape)](https://github.com/sayyidsh/devtape/releases/tag/v0.6.0)
 [![Live Viewer](https://img.shields.io/badge/Live_Viewer-GitHub_Pages-7dd9c8)](https://sayyidsh.github.io/devtape/)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-**DevTape** is the reference Rust implementation of the **DevTape Protocol (DTP v0.1)** — an open, local-first protocol for recording, scrubbing, rewinding, replaying, and inspecting developer and AI-agent execution sessions in a single portable `.tape` archive (`spec/RFC-0001-dtp-v0.1.md` & `spec/dtp_v1.proto`).
+**DevTape** is the reference Rust implementation of the **DevTape Protocol (DTP v0.1)** — an open, local-first protocol for recording, scrubbing, rewinding, replaying, importing, and inspecting developer and AI-agent execution sessions in a single portable `.tape` archive (`spec/RFC-0001-dtp-v0.1.md` & `spec/dtp_v1.proto`).
 
 - **Try the Zero-Install Timeline Viewer (with WASM `.tape` decoder):** **[https://sayyidsh.github.io/devtape/](https://sayyidsh.github.io/devtape/)** *(drag-and-drop any `.tape` file or click **"Load Sample Failing Tape"** to scrub through Timeline, HTTP, MCP, Git, and CI views immediately in your browser)*
 
@@ -23,7 +23,7 @@ brew install sayyidsh/tap/devtape
 cargo install devtape-cli
 
 # Or download the prebuilt macOS Apple Silicon binary directly from GitHub Releases
-curl -fsSL https://github.com/sayyidsh/devtape/releases/download/v0.5.0/devtape-aarch64-apple-darwin.tar.gz | tar -xz && chmod +x devtape
+curl -fsSL https://github.com/sayyidsh/devtape/releases/download/v0.6.0/devtape-aarch64-apple-darwin.tar.gz | tar -xz && chmod +x devtape
 ```
 
 ## 3-Step Quickstart
@@ -32,12 +32,16 @@ curl -fsSL https://github.com/sayyidsh/devtape/releases/download/v0.5.0/devtape-
 # 1. Record a command or AI-agent session (with automatic secret scrubbing, HTTP/MCP capture & Git shadow snapshot)
 devtape record --net --mcp --out session.tape -- cargo test
 
-# 2. Export a privacy-reviewed diff-only archive or standalone HTML report for a GitHub Issue or PR
+# 2. Export a privacy-reviewed diff-only archive, standalone HTML report, or sanitized asciicast (.cast)
 devtape export <SESSION_ID> --profile diff-only --review --out bug-report.tape
 devtape export <SESSION_ID> --profile full --format html --out bug-report.html
+devtape export <SESSION_ID> --profile full --format asciicast --out demo.cast
 
-# 3. Replay read-only in the terminal, inspect live WAL sessions, diff/search, open the UI, or serve MCP tools
+# 3. Replay read-only, import external traces (asciinema/OTLP/MCP), rewind selectively, or serve MCP tools
 devtape replay session.tape --speed 2.0 --headers
+devtape import recording.cast --out imported.tape
+devtape snapshots --json
+devtape rewind --ago 5m --path src/lib.rs
 devtape ps
 devtape tail --latest --follow
 devtape diff pass.tape fail.tape
@@ -53,16 +57,21 @@ Wrap any CI test or build step in 4 lines of YAML to automatically record `ext.c
 
 ```yaml
 - name: Run tests with DevTape failure capture
-  uses: sayyidsh/devtape@v0.5.0
+  uses: sayyidsh/devtape@v0.6.0
   with:
     command: cargo test --workspace
 ```
 
-## Custom Project Redaction Rules (`.devtape.toml`)
+## Custom Project Redaction & Entropy Rules (`.devtape.toml`)
 
-Drop a `.devtape.toml` in your repository root (or pass `--config <path>`) to layer organization-specific regex redaction rules on top of the 5 built-in rules (`AWS_KEY`, `GITHUB_TOKEN`, `API_KEY`, `BEARER`, `JWT`), attested deterministically as `dtp-scrub-0.1+custom:<blake3_6>`:
+Drop a `.devtape.toml` in your repository root (or pass `--config <path>`) to layer organization-specific regex redaction rules and opt-in Shannon entropy scanning on top of the built-in DTP v0.1 rules (`PRIVATE_KEY`, `DB_URL`, `AWS_KEY`, `GITHUB_TOKEN`, `GITLAB_TOKEN`, `SLACK_TOKEN`, `ANTHROPIC_KEY`, `STRIPE_KEY`, `GOOGLE_API_KEY`, `API_KEY`, `BEARER`, `JWT`, and sensitive `ENV_SECRET` assignments), attested deterministically as `dtp-scrub-0.1+custom:<blake3_6>`:
 
 ```toml
+[entropy]
+enabled = true
+min_len = 24
+threshold = 4.2
+
 [[redact]]
 kind = "CORP_TOKEN"
 pattern = '\bCORP_[0-9A-Z]{16}\b'
@@ -102,14 +111,20 @@ devtape tail --latest --follow --filter pty --db sessions.db
 devtape diff pass.tape fail.tape --json
 devtape search "502|503" network.tape --regex --stream http --json
 devtape snapshot --repo . --label before-change
+devtape snapshots --repo . --json
+devtape snapshot-diff SNAPSHOT_ID --repo . --stat
 devtape rewind --repo . --to SNAPSHOT_ID
+devtape rewind --repo . --ago 5m --path src/lib.rs
 devtape undo-rewind --repo .
 devtape sessions --db sessions.db
 devtape gc --max-age 7d --max-sessions 50 --vacuum --db sessions.db
+devtape import session.cast --out imported.tape
+devtape import trace.otlp.json --format otlp --out otel.tape
 devtape export SESSION_ID --db sessions.db --profile full --review --out exported.tape
 devtape export SESSION_ID --db sessions.db --profile diff-only --review --out diff.tape
 devtape export SESSION_ID --db sessions.db --profile trace-only --review --out trace.tape
 devtape export SESSION_ID --db sessions.db --profile full --format html --out report.html
+devtape export SESSION_ID --db sessions.db --profile full --format asciicast --out session.cast
 devtape view session.tape --port 0
 devtape mcp --tape session.tape
 devtape mcp --live --db sessions.db

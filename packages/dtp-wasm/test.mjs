@@ -4,7 +4,7 @@ import { initDtpWasm, decodeTape, decode_and_sanitize_tape_json } from './index.
 const dir = new URL('../../spec/conformance/', import.meta.url);
 const manifest = JSON.parse(await readFile(new URL('manifest.json', dir), 'utf8'));
 await initDtpWasm();
-assert.equal(manifest.length, 17);
+assert.equal(manifest.length, 18);
 let valid = 0, invalid = 0;
 for (const vector of manifest) {
   const bytes = await readFile(new URL(vector.filename, dir));
@@ -16,13 +16,19 @@ for (const vector of manifest) {
       assert.ok(decoded.manifest.redaction.ruleset_version.startsWith('dtp-scrub-0.1+custom:'));
       assert.ok(decoded.events.some(e => e.event.extension_id === 'ext.mcp.v1'));
     }
+    if (vector.filename === '18_otlp_import_and_hybrid_scrub.tape') {
+      assert.deepEqual(decoded.manifest.extensions, ['ext.http.v1', 'ext.otel.v1']);
+      assert.equal(decoded.manifest.redaction.redacted_count, 3);
+      assert.ok(decoded.events.some(e => e.event.extension_id === 'ext.otel.v1'));
+      assert.ok(decoded.events.some(e => e.event.extension_id === 'ext.http.v1'));
+    }
     valid++;
   } else {
     assert.throws(() => decode_and_sanitize_tape_json(bytes), undefined, vector.filename);
     invalid++;
   }
 }
-assert.equal(valid, 11); assert.equal(invalid, 6);
+assert.equal(valid, 12); assert.equal(invalid, 6);
 const wrapped = await readFile(new URL('01_minimal_session.tape', dir));
 wrapped.writeBigUInt64BE(1n << 32n, 8);
 assert.throws(() => decode_and_sanitize_tape_json(wrapped));

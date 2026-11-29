@@ -244,6 +244,93 @@ fn generate_and_validate_conformance_vectors() {
         "mcp_tool_exchange_custom_scrub".into(),
         mcp_archive.encode().unwrap(),
     ));
+    let mut otlp_manifest = manifest();
+    otlp_manifest.extensions = vec!["ext.http.v1".into(), "ext.otel.v1".into()];
+    otlp_manifest.redaction = RedactionAttestation {
+        ruleset_version: "dtp-scrub-0.1+custom:c4e8f1".into(),
+        redacted_count: 3,
+        local_map_excluded: true,
+    };
+    let mut otlp_span_start = envelope(
+        2,
+        CoreEvent::SpanStart {
+            kind: "http_tx".into(),
+            label: "POST /v1/checkout".into(),
+        },
+    );
+    otlp_span_start.span_id = "00f067aa0ba902b7".into();
+    otlp_span_start.parent_span_id = Some("root".into());
+    let mut otlp_attrs = envelope(
+        3,
+        CoreEvent::Extension {
+            extension_id: "ext.otel.v1".into(),
+            event_name: "span_attributes".into(),
+            payload: serde_json::json!({
+                "name": "POST /v1/checkout",
+                "attributes": {
+                    "db.connection_string": "<DTP:REDACTED:DB_URL:7f3a91>",
+                    "env.secret": "WEBHOOK_SECRET=<DTP:REDACTED:ENV_SECRET:8b2d4e>",
+                    "session.token": "<DTP:REDACTED:HIGH_ENTROPY:3c9e1a>"
+                }
+            }),
+        },
+    );
+    otlp_attrs.span_id = "00f067aa0ba902b7".into();
+    otlp_attrs.parent_span_id = Some("root".into());
+    let mut otlp_http = envelope(
+        4,
+        CoreEvent::Extension {
+            extension_id: "ext.http.v1".into(),
+            event_name: "http_exchange".into(),
+            payload: serde_json::json!({
+                "method": "POST",
+                "url": "https://api.internal/v1/checkout",
+                "request_headers": [],
+                "response_headers": [],
+                "request_body": "",
+                "response_body": "",
+                "request_body_truncated": false,
+                "response_body_truncated": false,
+                "status": 503,
+                "latency_ms": 42,
+                "request_bytes": 0,
+                "response_bytes": 0,
+                "bytes": 0
+            }),
+        },
+    );
+    otlp_http.span_id = "00f067aa0ba902b7".into();
+    otlp_http.parent_span_id = Some("root".into());
+    let mut otlp_span_end = envelope(
+        5,
+        CoreEvent::SpanEnd {
+            exit_code: 1,
+            duration_ms: 42,
+        },
+    );
+    otlp_span_end.span_id = "00f067aa0ba902b7".into();
+    otlp_span_end.parent_span_id = Some("root".into());
+    let otlp_events = vec![
+        envelope(1, start()),
+        otlp_span_start,
+        otlp_attrs,
+        otlp_http,
+        otlp_span_end,
+        envelope(
+            6,
+            CoreEvent::SessionEnd {
+                total_events: 6,
+                duration_ms: 43,
+            },
+        ),
+    ];
+    let otlp_archive = TapeArchive::new(otlp_manifest, otlp_events).unwrap();
+    vectors.push((
+        "18_otlp_import_and_hybrid_scrub.tape".into(),
+        "valid".into(),
+        "otlp_import_and_hybrid_scrub".into(),
+        otlp_archive.encode().unwrap(),
+    ));
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/conformance");
     fs::create_dir_all(&dir).unwrap();
     let mut index = Vec::new();
