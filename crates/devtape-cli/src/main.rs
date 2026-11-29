@@ -980,8 +980,47 @@ impl devtape_pty::RecordSink for StoreSink {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
+fn run_entry() -> std::process::ExitCode {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    match rt.block_on(Box::pin(run_cli())) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    #[cfg(windows)]
+    {
+        // Windows PE binaries default to a 1 MiB main-thread stack (vs. 8 MiB on Linux/macOS),
+        // which unoptimized debug state machines can exhaust. Match Unix's 8 MiB stack budget.
+        match std::thread::Builder::new()
+            .name("devtape-main".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(run_entry)
+        {
+            Ok(handle) => handle.join().unwrap_or(std::process::ExitCode::FAILURE),
+            Err(_) => run_entry(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        run_entry()
+    }
+}
+
+async fn run_cli() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let mut status = std::process::ExitCode::SUCCESS;
     match cli.command {
