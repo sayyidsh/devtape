@@ -90,14 +90,14 @@ fn detect_format(raw: &str) -> Result<ImportFormat, CoreError> {
                     return Ok(ImportFormat::McpJsonl);
                 }
             }
-            Value::Array(items) => {
+            Value::Array(items)
                 if items.iter().any(|item| {
                     item.as_object().is_some_and(|m| {
                         m.contains_key("resourceSpans") || m.contains_key("resourceLogs")
                     })
-                }) {
-                    return Ok(ImportFormat::Otlp);
-                }
+                }) =>
+            {
+                return Ok(ImportFormat::Otlp);
             }
             _ => {}
         }
