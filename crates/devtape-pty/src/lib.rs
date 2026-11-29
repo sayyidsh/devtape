@@ -12,7 +12,7 @@
 //! - **Cold Path (Async Collector):** Streams chunks through `OverlapScrubber`,
 //!   stamps monotonic `HlcTimestamp` envelopes, and produces a verified `TapeArchive`.
 
-use devtape_scrub::{CustomRule, OverlapScrubber, Scrubber};
+use devtape_scrub::{CustomRule, OverlapScrubber, ScrubConfig, Scrubber};
 use dtp_codec::{
     CodecError, CoreEvent, EventEnvelope, ExportProfile, HlcTimestamp, QosMode,
     RedactionAttestation, StreamChannel, TapeArchive, TapeManifest,
@@ -88,6 +88,8 @@ pub struct RecordConfig {
     pub resize_rx: Option<tokio::sync::watch::Receiver<(u16, u16)>>,
     /// Optional project-specific redaction rules from `.devtape.toml`.
     pub custom_rules: Vec<CustomRule>,
+    /// Optional full `.devtape.toml` configuration (including `[entropy]`).
+    pub scrub_config: Option<ScrubConfig>,
 }
 
 impl Default for RecordConfig {
@@ -107,6 +109,7 @@ impl Default for RecordConfig {
             interactive_stdin: false,
             resize_rx: None,
             custom_rules: Vec::new(),
+            scrub_config: None,
         }
     }
 }
@@ -460,7 +463,11 @@ impl PtyRecorder {
     pub async fn record(config: RecordConfig) -> Result<RecordOutcome, PtyError> {
         let start_instant = Instant::now();
         let mut clock = HlcTimestamp::now(1);
-        let mut meta_scrubber = Scrubber::with_custom_rules(&config.custom_rules)?;
+        let effective_scrub = config.scrub_config.clone().unwrap_or_else(|| ScrubConfig {
+            rules: config.custom_rules.clone(),
+            ..ScrubConfig::default()
+        });
+        let mut meta_scrubber = Scrubber::with_config(&effective_scrub)?;
         let ruleset_version = meta_scrubber.ruleset_version().to_string();
 
         let cmd_vec = if config.command.is_empty() {
@@ -704,8 +711,8 @@ impl PtyRecorder {
             }};
         }
         let mut seq: u64 = 1;
-        let mut stdout_scrubber = OverlapScrubber::with_custom_rules(&config.custom_rules)?;
-        let mut stdin_scrubber = OverlapScrubber::with_custom_rules(&config.custom_rules)?;
+        let mut stdout_scrubber = OverlapScrubber::with_config(&effective_scrub)?;
+        let mut stdin_scrubber = OverlapScrubber::with_config(&effective_scrub)?;
         let mut total_bytes_dropped: u64 = 0;
 
         // 1. SessionStart

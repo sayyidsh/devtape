@@ -6,7 +6,7 @@ pub use analysis::{
     HttpExchangeDiff, ReplayChannelFilter, ReplayOptions, ReplayPayload, ReplayStep, SearchMatch,
     StreamFilter, TapeDiffReport,
 };
-use devtape_scrub::{CustomRule, Scrubber, RULESET_VERSION};
+use devtape_scrub::{CustomRule, ScrubConfig, Scrubber, RULESET_VERSION};
 use dtp_codec::{
     CoreEvent, EventEnvelope, ExportProfile, StreamChannel, TapeArchive, TapeManifest,
 };
@@ -572,6 +572,22 @@ impl SessionStore {
         profile: ExportProfile,
         custom_rules: &[CustomRule],
     ) -> Result<(TapeArchive, ExportReviewReport), CoreError> {
+        self.export_session_with_config(
+            id,
+            profile,
+            &ScrubConfig {
+                rules: custom_rules.to_vec(),
+                ..ScrubConfig::default()
+            },
+        )
+    }
+
+    pub fn export_session_with_config(
+        &self,
+        id: &str,
+        profile: ExportProfile,
+        scrub_config: &ScrubConfig,
+    ) -> Result<(TapeArchive, ExportReviewReport), CoreError> {
         self.flush()?;
         let conn = Connection::open(&self.path)?;
         let raw: Option<String> = conn
@@ -589,7 +605,7 @@ impl SessionStore {
                 &row.get::<_, String>(0)?,
             )?);
         }
-        export_archive_with_profile_and_rules(manifest, events, profile, custom_rules)
+        export_archive_with_profile_and_config(manifest, events, profile, scrub_config)
     }
 }
 
@@ -901,10 +917,28 @@ pub fn export_archive_with_profile(
 
 /// Apply an export privacy profile and scrub an archive using built-in + custom redaction rules.
 pub fn export_archive_with_profile_and_rules(
+    manifest: TapeManifest,
+    events: Vec<EventEnvelope>,
+    profile: ExportProfile,
+    custom_rules: &[CustomRule],
+) -> Result<(TapeArchive, ExportReviewReport), CoreError> {
+    export_archive_with_profile_and_config(
+        manifest,
+        events,
+        profile,
+        &ScrubConfig {
+            rules: custom_rules.to_vec(),
+            ..ScrubConfig::default()
+        },
+    )
+}
+
+/// Apply an export privacy profile and scrub an archive using a full `.devtape.toml` `ScrubConfig`.
+pub fn export_archive_with_profile_and_config(
     mut manifest: TapeManifest,
     mut events: Vec<EventEnvelope>,
     profile: ExportProfile,
-    custom_rules: &[CustomRule],
+    scrub_config: &ScrubConfig,
 ) -> Result<(TapeArchive, ExportReviewReport), CoreError> {
     let id = manifest.session_id.clone();
     events.sort_by_key(|e| (e.hlc, e.seq));
@@ -945,7 +979,7 @@ pub fn export_archive_with_profile_and_rules(
         }
         keep
     });
-    let mut scrubber = Scrubber::with_custom_rules(custom_rules)?;
+    let mut scrubber = Scrubber::with_config(scrub_config)?;
     // Reassemble each channel before scrubbing so secrets split across events are detected.
     for channel in [
         StreamChannel::Stdin,
@@ -1029,7 +1063,7 @@ pub fn export_archive_with_profile_and_rules(
         .redaction
         .redacted_count
         .saturating_add(scrubber.redacted_count());
-    if !custom_rules.is_empty() || manifest.redaction.ruleset_version.is_empty() {
+    if scrub_config.is_custom_active() || manifest.redaction.ruleset_version.is_empty() {
         manifest.redaction.ruleset_version = scrubber.ruleset_version().to_string();
     } else if !manifest
         .redaction

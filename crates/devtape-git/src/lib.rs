@@ -30,6 +30,8 @@ pub enum GitError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShadowSnapshot {
     pub snapshot_id: String,
+    #[serde(default)]
+    pub created_at_ms: u64,
     pub label: Option<String>,
     pub git_tree_oid: String,
     pub tree_blake3: String,
@@ -48,7 +50,13 @@ impl ShadowSnapshot {
         CoreEvent::Extension {
             extension_id: "ext.git.v1".into(),
             event_name: "shadow_snapshot".into(),
-            payload: serde_json::json!({"snapshot_id":self.snapshot_id,"git_tree_oid":self.git_tree_oid,"head_oid":self.head_oid,"branch":self.branch}),
+            payload: serde_json::json!({
+                "snapshot_id": self.snapshot_id,
+                "created_at_ms": self.created_at_ms,
+                "git_tree_oid": self.git_tree_oid,
+                "head_oid": self.head_oid,
+                "branch": self.branch,
+            }),
         }
     }
 }
@@ -56,6 +64,43 @@ impl ShadowSnapshot {
 pub struct RewindOutcome {
     pub target: ShadowSnapshot,
     pub pre_rewind: ShadowSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restored_paths: Option<Vec<String>>,
+}
+#[derive(Debug, Clone, Default)]
+pub struct RewindOptions {
+    pub target_id: Option<String>,
+    pub ago_ms: Option<u64>,
+    pub paths: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotListEntry {
+    pub snapshot_id: String,
+    pub created_at_ms: u64,
+    pub label: Option<String>,
+    pub git_tree_oid: String,
+    pub tree_blake3: String,
+    pub changed_files_count: usize,
+    pub head_oid: Option<String>,
+    pub branch: Option<String>,
+    pub is_latest: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotListReport {
+    pub latest_snapshot_id: Option<String>,
+    pub pre_rewind_depth: usize,
+    pub snapshots: Vec<SnapshotListEntry>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotDiffReport {
+    pub from_snapshot_id: String,
+    pub to_snapshot_id: Option<String>,
+    pub from_tree_blake3: String,
+    pub to_tree_blake3: String,
+    pub added_files: Vec<String>,
+    pub modified_files: Vec<String>,
+    pub deleted_files: Vec<String>,
+    pub patch: String,
 }
 #[derive(Default, Serialize, Deserialize)]
 struct State {
@@ -74,6 +119,22 @@ impl Drop for TempIndex {
         let _ = fs::remove_file(&self.0);
         let _ = fs::remove_file(self.0.with_extension("lock"));
     }
+}
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
+fn infer_created_at_ms(id: &str) -> u64 {
+    let mut parts = id.split('-');
+    let _pid = parts.next();
+    parts
+        .next()
+        .and_then(|nanos| nanos.parse::<u128>().ok())
+        .map(|nanos| (nanos / 1_000_000).min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
 }
 fn unique() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -185,12 +246,15 @@ fn load(repo: &Repo, id: &str) -> Result<ShadowSnapshot, GitError> {
     if !p.exists() {
         return Err(GitError::NotFound(id.into()));
     }
-    let s: ShadowSnapshot = serde_json::from_slice(&fs::read(p)?)?;
+    let mut s: ShadowSnapshot = serde_json::from_slice(&fs::read(p)?)?;
     if s.snapshot_id != id
         || !s.git_tree_oid.bytes().all(|b| b.is_ascii_hexdigit())
         || !(s.git_tree_oid.len() == 40 || s.git_tree_oid.len() == 64)
     {
         return Err(GitError::Unsafe("invalid snapshot metadata".into()));
+    }
+    if s.created_at_ms == 0 {
+        s.created_at_ms = infer_created_at_ms(&s.snapshot_id);
     }
     Ok(s)
 }
@@ -332,17 +396,13 @@ fn store_chunks(repo: &Repo, data: &[u8]) -> Result<(), GitError> {
     }
     Ok(())
 }
-fn snapshot(repo: &Repo, label: Option<&str>, pre: bool) -> Result<ShadowSnapshot, GitError> {
-    let index = temp_index(repo, true)?;
-    git(
-        &repo.root,
-        &["-c", "core.autocrlf=false", "add", "-A", "--", "."],
-        Some(&index.0),
-    )?;
-    let oid = text(git(&repo.root, &["write-tree"], Some(&index.0))?)?;
-    let entries = tree(repo, &oid)?;
+fn compute_tree_blake3(
+    repo: &Repo,
+    entries: &[Entry],
+    populate_cas: bool,
+) -> Result<String, GitError> {
     let mut hasher = blake3::Hasher::new();
-    for e in &entries {
+    for e in entries {
         let data = git(&repo.root, &["cat-file", "blob", &e.oid], None)?;
         let digest = blake3::hash(&data);
         for part in [
@@ -353,10 +413,34 @@ fn snapshot(repo: &Repo, label: Option<&str>, pre: bool) -> Result<ShadowSnapsho
             hasher.update(&(part.len() as u64).to_be_bytes());
             hasher.update(part);
         }
-        if data.len() > AVG_CHUNK {
+        if populate_cas && data.len() > AVG_CHUNK {
             store_chunks(repo, &data)?;
         }
     }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+fn capture_ephemeral_tree(repo: &Repo) -> Result<(String, String, Vec<Entry>), GitError> {
+    let index = temp_index(repo, true)?;
+    git(
+        &repo.root,
+        &["-c", "core.autocrlf=false", "add", "-A", "--", "."],
+        Some(&index.0),
+    )?;
+    let oid = text(git(&repo.root, &["write-tree"], Some(&index.0))?)?;
+    let entries = tree(repo, &oid)?;
+    let tree_blake3 = compute_tree_blake3(repo, &entries, false)?;
+    Ok((oid, tree_blake3, entries))
+}
+fn snapshot(repo: &Repo, label: Option<&str>, pre: bool) -> Result<ShadowSnapshot, GitError> {
+    let index = temp_index(repo, true)?;
+    git(
+        &repo.root,
+        &["-c", "core.autocrlf=false", "add", "-A", "--", "."],
+        Some(&index.0),
+    )?;
+    let oid = text(git(&repo.root, &["write-tree"], Some(&index.0))?)?;
+    let entries = tree(repo, &oid)?;
+    let tree_blake3 = compute_tree_blake3(repo, &entries, true)?;
     let head = git(&repo.root, &["rev-parse", "--verify", "HEAD"], None)
         .ok()
         .map(text)
@@ -402,9 +486,10 @@ fn snapshot(repo: &Repo, label: Option<&str>, pre: bool) -> Result<ShadowSnapsho
     }
     let s = ShadowSnapshot {
         snapshot_id: unique(),
+        created_at_ms: now_ms(),
         label: label.map(str::to_owned),
         git_tree_oid: oid,
-        tree_blake3: hasher.finalize().to_hex().to_string(),
+        tree_blake3,
         changed_files: changed_files.into_iter().collect(),
         head_oid: head,
         branch,
@@ -1037,6 +1122,145 @@ fn restore_raw_backup(
     Ok(())
 }
 
+fn normalize_requested_paths(raw_paths: &[String]) -> Result<Vec<String>, GitError> {
+    let mut normalized = BTreeSet::new();
+    for raw in raw_paths {
+        let unified = raw.trim().replace('\\', "/");
+        let trimmed = unified
+            .strip_prefix("./")
+            .unwrap_or(&unified)
+            .trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Err(GitError::Unsafe("rewind --path cannot be empty".into()));
+        }
+        validate_safe_relative_path(trimmed).map_err(|e| GitError::Unsafe(e.to_string()))?;
+        normalized.insert(trimmed.to_string());
+    }
+    Ok(normalized.into_iter().collect())
+}
+
+fn path_matches_filter(candidate: &str, filter: &str) -> bool {
+    candidate == filter
+        || (candidate.starts_with(filter) && candidate.as_bytes().get(filter.len()) == Some(&b'/'))
+}
+
+fn resolve_selected_paths(
+    old: &[Entry],
+    new: &[Entry],
+    requested: &[String],
+) -> Result<Vec<String>, GitError> {
+    let mut affected = BTreeSet::new();
+    for req in requested {
+        let mut matched_any = false;
+        for entry in old.iter().chain(new.iter()) {
+            if path_matches_filter(&entry.path, req) {
+                affected.insert(entry.path.clone());
+                matched_any = true;
+            }
+        }
+        if !matched_any {
+            return Err(GitError::NotFound(format!(
+                "path not found in target or current tree: {req}"
+            )));
+        }
+    }
+    Ok(affected.into_iter().collect())
+}
+
+fn restore_selected_paths(
+    repo: &Repo,
+    target: &ShadowSnapshot,
+    current: &ShadowSnapshot,
+    affected: &[String],
+) -> Result<(), GitError> {
+    let old = tree(repo, &current.git_tree_oid)?;
+    let new = tree(repo, &target.git_tree_oid)?;
+    let old_set: BTreeSet<_> = old.iter().map(|e| e.path.as_str()).collect();
+    let new_set: BTreeSet<_> = new.iter().map(|e| e.path.as_str()).collect();
+    for path in affected {
+        check_ancestors(&repo.root, path)?;
+        if new_set.contains(path.as_str()) {
+            let disk_path = repo.root.join(path);
+            if !old_set.contains(path.as_str()) && fs::symlink_metadata(&disk_path).is_ok() {
+                return Err(GitError::Unsafe(format!(
+                    "unmanaged path would be overwritten: {path}"
+                )));
+            }
+            if let Ok(meta) = fs::symlink_metadata(&disk_path) {
+                if meta.is_dir() {
+                    return Err(GitError::Unsafe(format!(
+                        "directory would be overwritten: {path}"
+                    )));
+                }
+            }
+        }
+    }
+    let index_before = index_bytes(repo)?;
+    let index = temp_index(repo, false)?;
+    git(
+        &repo.root,
+        &["read-tree", &target.git_tree_oid],
+        Some(&index.0),
+    )?;
+    let mut checkout_paths: Vec<&str> = Vec::new();
+    for path in affected {
+        if new_set.contains(path.as_str()) {
+            let disk_path = repo.root.join(path);
+            match fs::remove_file(&disk_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            checkout_paths.push(path.as_str());
+        } else if old_set.contains(path.as_str()) {
+            remove_file_and_empty_parents(repo, &repo.root.join(path))?;
+        }
+    }
+    if !checkout_paths.is_empty() {
+        let mut args = vec!["-c", "core.autocrlf=false", "checkout-index", "-f", "--"];
+        args.extend(checkout_paths);
+        git(&repo.root, &args, Some(&index.0))?;
+    }
+    if index_before != index_bytes(repo)? {
+        return Err(GitError::Unsafe(
+            "real Git index changed concurrently".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn list_user_snapshots(repo: &Repo, st: &State) -> Result<Vec<ShadowSnapshot>, GitError> {
+    let pre_set: BTreeSet<&str> = st.pre_rewind_stack.iter().map(String::as_str).collect();
+    let mut snapshots = Vec::new();
+    let snapshots_dir = repo.dir.join("snapshots");
+    if !snapshots_dir.is_dir() {
+        return Ok(snapshots);
+    }
+    for item in fs::read_dir(snapshots_dir)? {
+        let path = item?.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if pre_set.contains(stem) {
+            continue;
+        }
+        let snap = load(repo, stem)?;
+        if matches!(snap.label.as_deref(), Some("pre-rewind" | "pre-undo")) {
+            continue;
+        }
+        snapshots.push(snap);
+    }
+    snapshots.sort_by(|a, b| {
+        a.created_at_ms
+            .cmp(&b.created_at_ms)
+            .then_with(|| a.snapshot_id.cmp(&b.snapshot_id))
+    });
+    Ok(snapshots)
+}
+
 pub struct GitSnapshotEngine;
 impl GitSnapshotEngine {
     pub fn create_snapshot(
@@ -1047,24 +1271,185 @@ impl GitSnapshotEngine {
         let _lock = OperationLock::acquire(&repo)?;
         snapshot(&repo, label, false)
     }
+
+    pub fn list_snapshots(repo_dir: &Path) -> Result<SnapshotListReport, GitError> {
+        let repo = resolve(repo_dir)?;
+        let st = state(&repo)?;
+        let user_snaps = list_user_snapshots(&repo, &st)?;
+        let entries = user_snaps
+            .into_iter()
+            .map(|s| {
+                let is_latest = st.latest_snapshot_id.as_deref() == Some(s.snapshot_id.as_str());
+                SnapshotListEntry {
+                    snapshot_id: s.snapshot_id,
+                    created_at_ms: s.created_at_ms,
+                    label: s.label,
+                    git_tree_oid: s.git_tree_oid,
+                    tree_blake3: s.tree_blake3,
+                    changed_files_count: s.changed_files.len(),
+                    head_oid: s.head_oid,
+                    branch: s.branch,
+                    is_latest,
+                }
+            })
+            .collect();
+        Ok(SnapshotListReport {
+            latest_snapshot_id: st.latest_snapshot_id,
+            pre_rewind_depth: st.pre_rewind_stack.len(),
+            snapshots: entries,
+        })
+    }
+
+    pub fn diff_snapshots(
+        repo_dir: &Path,
+        from_id: Option<&str>,
+        to_id: Option<&str>,
+    ) -> Result<SnapshotDiffReport, GitError> {
+        let repo = resolve(repo_dir)?;
+        let st = state(&repo)?;
+        let resolved_from_id = from_id
+            .map(str::to_owned)
+            .or_else(|| st.latest_snapshot_id.clone())
+            .ok_or_else(|| GitError::NotFound("latest snapshot".into()))?;
+        let from_snap = load(&repo, &resolved_from_id)?;
+        let from_entries = tree(&repo, &from_snap.git_tree_oid)?;
+
+        let (to_snap_id, to_tree_oid, to_tree_blake3, to_entries) = if let Some(tid) = to_id {
+            let to_snap = load(&repo, tid)?;
+            let entries = tree(&repo, &to_snap.git_tree_oid)?;
+            (
+                Some(to_snap.snapshot_id),
+                to_snap.git_tree_oid,
+                to_snap.tree_blake3,
+                entries,
+            )
+        } else {
+            let (oid, digest, entries) = capture_ephemeral_tree(&repo)?;
+            (None, oid, digest, entries)
+        };
+
+        let from_map: std::collections::BTreeMap<&str, (&str, &str)> = from_entries
+            .iter()
+            .map(|e| (e.path.as_str(), (e.mode.as_str(), e.oid.as_str())))
+            .collect();
+        let to_map: std::collections::BTreeMap<&str, (&str, &str)> = to_entries
+            .iter()
+            .map(|e| (e.path.as_str(), (e.mode.as_str(), e.oid.as_str())))
+            .collect();
+
+        let mut added_files = Vec::new();
+        let mut modified_files = Vec::new();
+        let mut deleted_files = Vec::new();
+
+        for (path, to_meta) in &to_map {
+            match from_map.get(path) {
+                None => added_files.push((*path).to_string()),
+                Some(from_meta) if from_meta != to_meta => modified_files.push((*path).to_string()),
+                Some(_) => {}
+            }
+        }
+        for path in from_map.keys() {
+            if !to_map.contains_key(path) {
+                deleted_files.push((*path).to_string());
+            }
+        }
+
+        let patch_bytes = git(
+            &repo.root,
+            &[
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                &from_snap.git_tree_oid,
+                &to_tree_oid,
+                "--",
+            ],
+            None,
+        )?;
+        let patch = String::from_utf8_lossy(&patch_bytes).into_owned();
+
+        Ok(SnapshotDiffReport {
+            from_snapshot_id: from_snap.snapshot_id,
+            to_snapshot_id: to_snap_id,
+            from_tree_blake3: from_snap.tree_blake3,
+            to_tree_blake3,
+            added_files,
+            modified_files,
+            deleted_files,
+            patch,
+        })
+    }
+
     pub fn rewind(repo_dir: &Path, target_id: Option<&str>) -> Result<RewindOutcome, GitError> {
+        Self::rewind_with_options(
+            repo_dir,
+            &RewindOptions {
+                target_id: target_id.map(str::to_owned),
+                ago_ms: None,
+                paths: Vec::new(),
+            },
+        )
+    }
+
+    pub fn rewind_with_options(
+        repo_dir: &Path,
+        options: &RewindOptions,
+    ) -> Result<RewindOutcome, GitError> {
+        if options.target_id.is_some() && options.ago_ms.is_some() {
+            return Err(GitError::Unsafe(
+                "cannot specify both --to and --ago".into(),
+            ));
+        }
+        let requested_paths = normalize_requested_paths(&options.paths)?;
         let repo = resolve(repo_dir)?;
         let _lock = OperationLock::acquire(&repo)?;
         let mut st = state(&repo)?;
-        let id = target_id
-            .map(str::to_owned)
-            .or(st.latest_snapshot_id.clone())
-            .ok_or_else(|| GitError::NotFound("latest snapshot".into()))?;
-        let target = load(&repo, &id)?;
+        let target = if let Some(ref id) = options.target_id {
+            load(&repo, id)?
+        } else if let Some(ago) = options.ago_ms {
+            let cutoff_ms = now_ms().saturating_sub(ago);
+            let candidates = list_user_snapshots(&repo, &st)?;
+            candidates
+                .into_iter()
+                .rev()
+                .find(|s| s.created_at_ms <= cutoff_ms)
+                .ok_or_else(|| GitError::NotFound(format!("snapshot at or before {ago}ms ago")))?
+        } else {
+            let id = st
+                .latest_snapshot_id
+                .clone()
+                .ok_or_else(|| GitError::NotFound("latest snapshot".into()))?;
+            load(&repo, &id)?
+        };
+
+        let affected_paths = if requested_paths.is_empty() {
+            None
+        } else {
+            let (_, _, current_entries) = capture_ephemeral_tree(&repo)?;
+            let target_entries = tree(&repo, &target.git_tree_oid)?;
+            Some(resolve_selected_paths(
+                &current_entries,
+                &target_entries,
+                &requested_paths,
+            )?)
+        };
+
         let backup = snapshot(&repo, Some("pre-rewind"), true)?;
         create_raw_backup(&repo, &backup)?;
         st.pre_rewind_stack.push(backup.snapshot_id.clone());
         st.last_pre_rewind_id = Some(backup.snapshot_id.clone());
         save_state(&repo, &st)?;
-        restore_git_tree(&repo, &target, &backup)?;
+
+        if let Some(ref affected) = affected_paths {
+            restore_selected_paths(&repo, &target, &backup, affected)?;
+        } else {
+            restore_git_tree(&repo, &target, &backup)?;
+        }
+
         Ok(RewindOutcome {
             target,
             pre_rewind: backup,
+            restored_paths: affected_paths,
         })
     }
     pub fn undo_rewind(repo_dir: &Path) -> Result<ShadowSnapshot, GitError> {

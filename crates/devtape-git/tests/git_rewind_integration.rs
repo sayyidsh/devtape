@@ -240,3 +240,85 @@ fn undo_fails_before_mutation_when_raw_backup_is_corrupt() {
     assert!(GitSnapshotEngine::undo_rewind(&r.0).is_err());
     assert_eq!(fs::read(r.0.join("a.txt")).unwrap(), restored_target);
 }
+
+#[test]
+fn list_snapshots_diff_ago_and_selective_path_rewind_preserve_other_files_and_undo() {
+    let r = repo();
+    let s1 = GitSnapshotEngine::create_snapshot(&r.0, Some("baseline")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(80));
+
+    fs::write(r.0.join("a.txt"), "midway a\n").unwrap();
+    let s2 = GitSnapshotEngine::create_snapshot(&r.0, Some("midway")).unwrap();
+
+    fs::write(r.0.join("a.txt"), "broken a\n").unwrap();
+    fs::write(r.0.join("b.txt"), "keep modified b\n").unwrap();
+    fs::write(r.0.join("src/c.rs"), "broken c\n").unwrap();
+    fs::write(r.0.join("src/extra.rs"), "agent extra\n").unwrap();
+    fs::write(r.0.join("keep_untracked.txt"), "keep me\n").unwrap();
+
+    let listing = GitSnapshotEngine::list_snapshots(&r.0).unwrap();
+    assert_eq!(listing.snapshots.len(), 2);
+    assert_eq!(listing.snapshots[0].snapshot_id, s1.snapshot_id);
+    assert_eq!(listing.snapshots[1].snapshot_id, s2.snapshot_id);
+    assert!(listing.snapshots[1].is_latest);
+
+    // Diff s1 against live working tree without mutating Git index
+    let diff = GitSnapshotEngine::diff_snapshots(&r.0, Some(&s1.snapshot_id), None).unwrap();
+    assert!(diff.added_files.contains(&"src/extra.rs".to_string()));
+    assert!(diff.added_files.contains(&"keep_untracked.txt".to_string()));
+    assert!(diff.modified_files.contains(&"a.txt".to_string()));
+    assert!(diff.modified_files.contains(&"b.txt".to_string()));
+    assert!(diff.patch.contains("-original a.txt"));
+
+    // Selective --path rewind restores a.txt and src/ (including removing src/extra.rs),
+    // while leaving b.txt and keep_untracked.txt untouched!
+    let selective = GitSnapshotEngine::rewind_with_options(
+        &r.0,
+        &devtape_git::RewindOptions {
+            target_id: Some(s1.snapshot_id.clone()),
+            ago_ms: None,
+            paths: vec!["a.txt".into(), "src".into()],
+        },
+    )
+    .unwrap();
+    assert!(selective.restored_paths.is_some());
+    assert_eq!(
+        fs::read_to_string(r.0.join("a.txt")).unwrap(),
+        "original a.txt\n"
+    );
+    assert_eq!(
+        fs::read_to_string(r.0.join("src/c.rs")).unwrap(),
+        "original src/c.rs\n"
+    );
+    assert!(!r.0.join("src/extra.rs").exists());
+    assert_eq!(
+        fs::read_to_string(r.0.join("b.txt")).unwrap(),
+        "keep modified b\n"
+    );
+    assert_eq!(
+        fs::read_to_string(r.0.join("keep_untracked.txt")).unwrap(),
+        "keep me\n"
+    );
+
+    // undo_rewind restores byte-exact pre-rewind state across all files!
+    GitSnapshotEngine::undo_rewind(&r.0).unwrap();
+    assert_eq!(fs::read_to_string(r.0.join("a.txt")).unwrap(), "broken a\n");
+    assert_eq!(
+        fs::read_to_string(r.0.join("src/extra.rs")).unwrap(),
+        "agent extra\n"
+    );
+
+    // Relative --ago rewind selects a snapshot at or before the cutoff.
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let ago_outcome = GitSnapshotEngine::rewind_with_options(
+        &r.0,
+        &devtape_git::RewindOptions {
+            target_id: None,
+            ago_ms: Some(40),
+            paths: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert_eq!(ago_outcome.target.snapshot_id, s2.snapshot_id);
+    assert_eq!(fs::read_to_string(r.0.join("a.txt")).unwrap(), "midway a\n");
+}

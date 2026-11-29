@@ -3,7 +3,7 @@
 //! Read-only JSON-RPC 2.0 MCP server (for `.tape` archives and live SQLite WAL stores)
 //! and `ext.mcp.v1` stdio proxy capture.
 
-use devtape_scrub::{CustomRule, ScrubConfigError, Scrubber};
+use devtape_scrub::{CustomRule, ScrubConfig, ScrubConfigError, Scrubber};
 use dtp_codec::{
     sanitize_ansi_for_replay, AnsiReplaySanitizer, CoreEvent, HlcTimestamp, StreamChannel,
     TapeArchive,
@@ -747,7 +747,20 @@ impl McpProxySession {
         server_name: impl Into<String>,
         custom_rules: &[CustomRule],
     ) -> Result<Self, ScrubConfigError> {
-        let mut scrubber = Scrubber::with_custom_rules(custom_rules)?;
+        Self::with_config(
+            server_name,
+            &ScrubConfig {
+                rules: custom_rules.to_vec(),
+                ..ScrubConfig::default()
+            },
+        )
+    }
+
+    pub fn with_config(
+        server_name: impl Into<String>,
+        config: &ScrubConfig,
+    ) -> Result<Self, ScrubConfigError> {
+        let mut scrubber = Scrubber::with_config(config)?;
         let raw_name = server_name.into();
         let clean_name = sanitize_ansi_for_replay(&scrubber.scrub_str(&raw_name));
         Ok(Self {

@@ -4,7 +4,7 @@ mod ci;
 
 use clap::{Parser, Subcommand};
 use devtape_pty::{PtyRecorder, RecordConfig};
-use devtape_scrub::{CustomRule, OverlapScrubber, ScrubConfig, Scrubber, RULESET_VERSION};
+use devtape_scrub::{OverlapScrubber, ScrubConfig, Scrubber, RULESET_VERSION};
 use dtp_codec::{
     CoreEvent, EventEnvelope, ExportProfile, HlcTimestamp, QosMode, RedactionAttestation,
     StreamChannel, TapeArchive, TapeManifest,
@@ -213,12 +213,40 @@ enum Commands {
         #[arg(long)]
         label: Option<String>,
     },
-    /// Restore a snapshot after making a safety snapshot.
+    /// List recorded shadow snapshots in the repository.
+    Snapshots {
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compare a shadow snapshot against the working tree or another snapshot.
+    SnapshotDiff {
+        /// Base snapshot ID (defaults to the latest snapshot if omitted).
+        from: Option<String>,
+        /// Target snapshot ID (defaults to the live working tree if omitted).
+        to: Option<String>,
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// Show file summary statistics only without the unified patch.
+        #[arg(long)]
+        stat: bool,
+        /// Emit machine-readable JSON report.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore a snapshot (or selected paths) after making a byte-exact safety snapshot.
     Rewind {
         #[arg(long, default_value = ".")]
         repo: PathBuf,
         #[arg(long)]
         to: Option<String>,
+        /// Rewind to the most recent snapshot at or before this relative duration ago (e.g. 30s, 5m, 1h).
+        #[arg(long)]
+        ago: Option<String>,
+        /// Restore only specific safe relative file or directory paths (repeatable).
+        #[arg(long = "path")]
+        paths: Vec<String>,
     },
     /// Restore the most recent pre-rewind snapshot.
     UndoRewind {
@@ -282,17 +310,15 @@ fn parse_duration_ms(raw: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("duration overflow in '{raw}'"))
 }
 
-fn load_custom_rules(
-    explicit: Option<&Path>,
-) -> Result<Vec<CustomRule>, Box<dyn std::error::Error>> {
+fn load_scrub_config(explicit: Option<&Path>) -> Result<ScrubConfig, Box<dyn std::error::Error>> {
     if let Some(path) = explicit {
-        return Ok(ScrubConfig::from_path(path)?.rules);
+        return Ok(ScrubConfig::from_path(path)?);
     }
     let cwd = std::env::current_dir()?;
     if let Some((_, cfg)) = ScrubConfig::discover(&cwd)? {
-        return Ok(cfg.rules);
+        return Ok(cfg);
     }
-    Ok(Vec::new())
+    Ok(ScrubConfig::default())
 }
 
 fn scrub_json_with(v: &mut serde_json::Value, s: &mut Scrubber) {
@@ -554,7 +580,7 @@ fn run_mcp_proxy(
     config: Option<PathBuf>,
     cmd: Vec<String>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
-    let custom_rules = load_custom_rules(config.as_deref())?;
+    let scrub_config = load_scrub_config(config.as_deref())?;
     let server_label = name.unwrap_or_else(|| {
         Path::new(&cmd[0])
             .file_name()
@@ -562,7 +588,7 @@ fn run_mcp_proxy(
             .unwrap_or("mcp-server")
             .to_string()
     });
-    let session = devtape_mcp::McpProxySession::new(server_label, &custom_rules)?;
+    let session = devtape_mcp::McpProxySession::with_config(server_label, &scrub_config)?;
     let state = Arc::new(Mutex::new((
         session,
         Vec::<devtape_mcp::McpTraceRecord>::new(),
@@ -969,7 +995,7 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             cmd,
         } => {
             let qos_mode = parse_qos_mode(&qos)?;
-            let custom_rules = load_custom_rules(config.as_deref())?;
+            let scrub_config = load_scrub_config(config.as_deref())?;
             let store = open_store(db)?;
             let proxy = if net {
                 Some(devtape_net::Proxy::start().await?)
@@ -998,16 +1024,17 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                 interactive_stdin: std::io::IsTerminal::is_terminal(&std::io::stdin()),
                 qos_mode,
                 max_buffer_bytes,
-                custom_rules: custom_rules.clone(),
+                custom_rules: scrub_config.rules.clone(),
+                scrub_config: Some(scrub_config.clone()),
                 ..RecordConfig::default()
             };
             let mut outcome = PtyRecorder::record(rec_config).await?;
             let mut timed_extensions: Vec<(HlcTimestamp, CoreEvent)> = Vec::new();
             if let Some(proxy) = proxy {
                 let captured = proxy.shutdown().await?;
-                let mut custom_scrubber = Scrubber::with_custom_rules(&custom_rules)?;
+                let mut custom_scrubber = Scrubber::with_config(&scrub_config)?;
                 for mut capture in captured.events {
-                    if !custom_rules.is_empty() {
+                    if scrub_config.is_custom_active() {
                         if let CoreEvent::Extension { payload, .. } = &mut capture.event {
                             scrub_json_with(payload, &mut custom_scrubber);
                         }
@@ -1025,11 +1052,11 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             if let Some(dir) = mcp_trace_dir {
                 let mcp_records = load_mcp_trace_dir(dir.path())?;
                 if !mcp_records.is_empty() {
-                    let mut custom_scrubber = Scrubber::with_custom_rules(&custom_rules)?;
+                    let mut custom_scrubber = Scrubber::with_config(&scrub_config)?;
                     let mut mcp_redacted = 0u64;
                     for mut rec in mcp_records {
                         mcp_redacted = mcp_redacted.saturating_add(rec.redacted_count);
-                        if !custom_rules.is_empty() {
+                        if scrub_config.is_custom_active() {
                             if let CoreEvent::Extension { payload, .. } = &mut rec.event {
                                 scrub_json_with(payload, &mut custom_scrubber);
                             }
@@ -1058,7 +1085,7 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             if is_repo {
                 match devtape_git::GitSnapshotEngine::create_snapshot(&cwd, Some("record")) {
                     Ok(mut snapshot) => {
-                        let mut path_scrubber = Scrubber::with_custom_rules(&custom_rules)?;
+                        let mut path_scrubber = Scrubber::with_config(&scrub_config)?;
                         snapshot.changed_files = snapshot
                             .changed_files
                             .into_iter()
@@ -1108,8 +1135,8 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             if let Some((mut payload, redacted_count)) =
                 ci::github_context(|key| std::env::var(key).ok(), outcome.exit_code)
             {
-                let mut custom_scrubber = Scrubber::with_custom_rules(&custom_rules)?;
-                if !custom_rules.is_empty() {
+                let mut custom_scrubber = Scrubber::with_config(&scrub_config)?;
+                if scrub_config.is_custom_active() {
                     scrub_json_with(&mut payload, &mut custom_scrubber);
                 }
                 outcome.archive = ci::append_context(
@@ -1285,19 +1312,19 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             if format != "tape" && format != "html" {
                 return Err(format!("unknown format: {format}").into());
             }
-            let custom_rules = load_custom_rules(config.as_deref())?;
+            let scrub_config = load_scrub_config(config.as_deref())?;
             let (archive, report) = if Path::new(&session_id).is_file() {
                 let archive = TapeArchive::decode(&fs::read(&session_id)?)?;
-                devtape_core::export_archive_with_profile_and_rules(
+                devtape_core::export_archive_with_profile_and_config(
                     archive.manifest,
                     archive.events,
                     profile,
-                    &custom_rules,
+                    &scrub_config,
                 )?
             } else {
                 let store = open_store(db)?;
                 let result =
-                    store.export_session_with_rules(&session_id, profile, &custom_rules)?;
+                    store.export_session_with_config(&session_id, profile, &scrub_config)?;
                 store.close()?;
                 result
             };
@@ -1317,13 +1344,80 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                 label.as_deref()
             )?)?
         ),
-        Commands::Rewind { repo, to } => println!(
-            "{}",
-            serde_json::to_string_pretty(&devtape_git::GitSnapshotEngine::rewind(
+        Commands::Snapshots { repo, json } => {
+            let report = devtape_git::GitSnapshotEngine::list_snapshots(&repo)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("SNAPSHOT ID\tCREATED MS\tBRANCH\tCHANGED\tLATEST\tLABEL");
+                for entry in &report.snapshots {
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}\t{}",
+                        entry.snapshot_id,
+                        entry.created_at_ms,
+                        entry.branch.as_deref().unwrap_or("-"),
+                        entry.changed_files_count,
+                        if entry.is_latest { "*" } else { "" },
+                        entry.label.as_deref().unwrap_or("-")
+                    );
+                }
+            }
+        }
+        Commands::SnapshotDiff {
+            from,
+            to,
+            repo,
+            stat,
+            json,
+        } => {
+            let report = devtape_git::GitSnapshotEngine::diff_snapshots(
                 &repo,
-                to.as_deref()
-            )?)?
-        ),
+                from.as_deref(),
+                to.as_deref(),
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let target_label = report.to_snapshot_id.as_deref().unwrap_or("working-tree");
+                println!(
+                    "Snapshot Diff: {} -> {} (+{} ~{} -{})",
+                    report.from_snapshot_id,
+                    target_label,
+                    report.added_files.len(),
+                    report.modified_files.len(),
+                    report.deleted_files.len()
+                );
+                for f in &report.added_files {
+                    println!("  + {f}");
+                }
+                for f in &report.modified_files {
+                    println!("  ~ {f}");
+                }
+                for f in &report.deleted_files {
+                    println!("  - {f}");
+                }
+                if !stat && !report.patch.is_empty() {
+                    println!("\n{}", report.patch.trim_end());
+                }
+            }
+        }
+        Commands::Rewind {
+            repo,
+            to,
+            ago,
+            paths,
+        } => {
+            let ago_ms = ago.as_deref().map(parse_duration_ms).transpose()?;
+            let outcome = devtape_git::GitSnapshotEngine::rewind_with_options(
+                &repo,
+                &devtape_git::RewindOptions {
+                    target_id: to,
+                    ago_ms,
+                    paths,
+                },
+            )?;
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
+        }
         Commands::UndoRewind { repo } => println!(
             "{}",
             serde_json::to_string_pretty(&devtape_git::GitSnapshotEngine::undo_rewind(&repo)?)?
@@ -1474,10 +1568,10 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             );
         }
         Commands::ScrubCheck { config } => {
-            let custom_rules = load_custom_rules(config.as_deref())?;
+            let scrub_config = load_scrub_config(config.as_deref())?;
             let mut input = String::new();
             io::stdin().read_to_string(&mut input)?;
-            let mut scrubber = OverlapScrubber::with_custom_rules(&custom_rules)?;
+            let mut scrubber = OverlapScrubber::with_config(&scrub_config)?;
             let mut out = scrubber.push_chunk(&input);
             out.push_str(&scrubber.finish());
             print!("{out}");

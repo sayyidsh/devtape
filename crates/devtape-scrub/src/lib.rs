@@ -18,9 +18,30 @@ pub struct CustomRule {
     pub pattern: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub const DEFAULT_ENTROPY_MIN_LEN: usize = 24;
+pub const DEFAULT_ENTROPY_THRESHOLD: f64 = 4.2;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntropyConfig {
+    pub enabled: bool,
+    pub min_len: usize,
+    pub threshold: f64,
+}
+
+impl Default for EntropyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_len: DEFAULT_ENTROPY_MIN_LEN,
+            threshold: DEFAULT_ENTROPY_THRESHOLD,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ScrubConfig {
     pub rules: Vec<CustomRule>,
+    pub entropy: EntropyConfig,
 }
 
 #[derive(Debug, Error)]
@@ -144,21 +165,67 @@ fn parse_toml_string(raw: &str, line: usize) -> Result<String, ScrubConfigError>
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    None,
+    Redact,
+    Entropy,
+}
+
+fn parse_toml_bool(raw: &str, line: usize) -> Result<bool, ScrubConfigError> {
+    match raw.trim() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(ScrubConfigError::Parse {
+            line,
+            message: format!("expected boolean 'true' or 'false', found '{other}'"),
+        }),
+    }
+}
+
+fn parse_toml_usize(raw: &str, line: usize) -> Result<usize, ScrubConfigError> {
+    raw.trim()
+        .parse::<usize>()
+        .map_err(|_| ScrubConfigError::Parse {
+            line,
+            message: format!("expected positive integer, found '{}'", raw.trim()),
+        })
+}
+
+fn parse_toml_f64(raw: &str, line: usize) -> Result<f64, ScrubConfigError> {
+    let val = raw
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| ScrubConfigError::Parse {
+            line,
+            message: format!("expected floating-point number, found '{}'", raw.trim()),
+        })?;
+    if !val.is_finite() || !(0.5..=8.0).contains(&val) {
+        return Err(ScrubConfigError::Parse {
+            line,
+            message: "entropy 'threshold' must be between 0.5 and 8.0".into(),
+        });
+    }
+    Ok(val)
+}
+
 impl ScrubConfig {
-    /// Parses `.devtape.toml` containing zero or more `[[redact]]` rule tables.
+    /// Parses `.devtape.toml` containing optional `[entropy]` and zero or more `[[redact]]` rule tables.
     pub fn parse_toml(src: &str) -> Result<Self, ScrubConfigError> {
         let mut rules = Vec::new();
-        let mut in_redact = false;
+        let mut entropy = EntropyConfig::default();
+        let mut seen_entropy = false;
+        let mut section = Section::None;
         let mut current_kind: Option<(usize, String)> = None;
         let mut current_pattern: Option<(usize, String)> = None;
 
         let flush_entry = |rules: &mut Vec<CustomRule>,
-                           in_redact: bool,
+                           section: Section,
                            kind: Option<(usize, String)>,
                            pattern: Option<(usize, String)>,
                            line: usize|
          -> Result<(), ScrubConfigError> {
-            if !in_redact {
+            if section != Section::Redact {
                 return Ok(());
             }
             let Some((_, raw_kind)) = kind else {
@@ -198,26 +265,40 @@ impl ScrubConfig {
                 continue;
             }
             if cleaned.starts_with('[') {
+                flush_entry(
+                    &mut rules,
+                    section,
+                    current_kind.take(),
+                    current_pattern.take(),
+                    line_no,
+                )?;
                 if cleaned == "[[redact]]" {
-                    flush_entry(
-                        &mut rules,
-                        in_redact,
-                        current_kind.take(),
-                        current_pattern.take(),
-                        line_no,
-                    )?;
-                    in_redact = true;
+                    section = Section::Redact;
+                    continue;
+                }
+                if cleaned == "[entropy]" {
+                    if seen_entropy {
+                        return Err(ScrubConfigError::Parse {
+                            line: line_no,
+                            message: "duplicate [entropy] table".into(),
+                        });
+                    }
+                    seen_entropy = true;
+                    section = Section::Entropy;
                     continue;
                 }
                 return Err(ScrubConfigError::Parse {
                     line: line_no,
-                    message: format!("unsupported table header '{cleaned}' (expected [[redact]])"),
+                    message: format!(
+                        "unsupported table header '{cleaned}' (expected [[redact]] or [entropy])"
+                    ),
                 });
             }
-            if !in_redact {
+            if section == Section::None {
                 return Err(ScrubConfigError::Parse {
                     line: line_no,
-                    message: "key-value pairs must appear under a [[redact]] header".into(),
+                    message: "key-value pairs must appear under a [[redact]] or [entropy] header"
+                        .into(),
                 });
             }
             let Some((key, value)) = cleaned.split_once('=') else {
@@ -226,8 +307,8 @@ impl ScrubConfig {
                     message: "expected 'key = value'".into(),
                 });
             };
-            match key.trim() {
-                "kind" => {
+            match (section, key.trim()) {
+                (Section::Redact, "kind") => {
                     if current_kind.is_some() {
                         return Err(ScrubConfigError::Parse {
                             line: line_no,
@@ -236,7 +317,7 @@ impl ScrubConfig {
                     }
                     current_kind = Some((line_no, parse_toml_string(value, line_no)?));
                 }
-                "pattern" => {
+                (Section::Redact, "pattern") => {
                     if current_pattern.is_some() {
                         return Err(ScrubConfigError::Parse {
                             line: line_no,
@@ -245,7 +326,7 @@ impl ScrubConfig {
                     }
                     current_pattern = Some((line_no, parse_toml_string(value, line_no)?));
                 }
-                other => {
+                (Section::Redact, other) => {
                     return Err(ScrubConfigError::Parse {
                         line: line_no,
                         message: format!(
@@ -253,17 +334,46 @@ impl ScrubConfig {
                         ),
                     });
                 }
+                (Section::Entropy, "enabled") => {
+                    entropy.enabled = parse_toml_bool(value, line_no)?;
+                }
+                (Section::Entropy, "min_len") => {
+                    let min_len = parse_toml_usize(value, line_no)?;
+                    if !(8..=512).contains(&min_len) {
+                        return Err(ScrubConfigError::Parse {
+                            line: line_no,
+                            message: "entropy 'min_len' must be between 8 and 512".into(),
+                        });
+                    }
+                    entropy.min_len = min_len;
+                }
+                (Section::Entropy, "threshold") => {
+                    entropy.threshold = parse_toml_f64(value, line_no)?;
+                }
+                (Section::Entropy, other) => {
+                    return Err(ScrubConfigError::Parse {
+                        line: line_no,
+                        message: format!(
+                            "unknown key '{other}' in [entropy] table (expected 'enabled', 'min_len', or 'threshold')"
+                        ),
+                    });
+                }
+                (Section::None, _) => unreachable!(),
             }
         }
 
         flush_entry(
             &mut rules,
-            in_redact,
+            section,
             current_kind,
             current_pattern,
             src.lines().count().max(1),
         )?;
-        Ok(Self { rules })
+        Ok(Self { rules, entropy })
+    }
+
+    pub fn is_custom_active(&self) -> bool {
+        !self.rules.is_empty() || self.entropy.enabled
     }
 
     pub fn from_path(path: &Path) -> Result<Self, ScrubConfigError> {
@@ -287,18 +397,54 @@ impl ScrubConfig {
     }
 }
 
-/// Computes the deterministic `RedactionAttestation.ruleset_version` string.
+/// Computes Shannon entropy in bits per byte (`0.0..=8.0`).
+pub fn shannon_entropy(input: &str) -> f64 {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0u32; 256];
+    for &b in bytes {
+        counts[b as usize] += 1;
+    }
+    let len = bytes.len() as f64;
+    let mut entropy = 0.0;
+    for &count in &counts {
+        if count > 0 {
+            let p = f64::from(count) / len;
+            entropy -= p * p.log2();
+        }
+    }
+    entropy
+}
+
+/// Computes the deterministic `RedactionAttestation.ruleset_version` string for custom rules.
 pub fn compute_ruleset_version(custom: &[CustomRule]) -> String {
-    if custom.is_empty() {
+    compute_config_ruleset_version(&ScrubConfig {
+        rules: custom.to_vec(),
+        entropy: EntropyConfig::default(),
+    })
+}
+
+/// Computes the deterministic `RedactionAttestation.ruleset_version` string for a full `ScrubConfig`.
+pub fn compute_config_ruleset_version(config: &ScrubConfig) -> String {
+    if !config.is_custom_active() {
         return RULESET_VERSION.to_string();
     }
     let mut hasher = blake3::Hasher::new();
-    for rule in custom {
+    for rule in &config.rules {
         let normalized = normalize_kind(&rule.kind).unwrap_or_else(|_| rule.kind.clone());
         hasher.update(normalized.as_bytes());
         hasher.update(&[0]);
         hasher.update(rule.pattern.as_bytes());
         hasher.update(b"\n");
+    }
+    if config.entropy.enabled {
+        let spec = format!(
+            "entropy\0{}\0{:.4}\n",
+            config.entropy.min_len, config.entropy.threshold
+        );
+        hasher.update(spec.as_bytes());
     }
     let hex = hasher.finalize().to_hex();
     format!("{RULESET_VERSION}+custom:{}", &hex[..6])
@@ -311,6 +457,9 @@ struct Rule {
 
 pub struct Scrubber {
     rules: Vec<Rule>,
+    env_assignment_regex: Regex,
+    entropy: EntropyConfig,
+    entropy_token_regex: Regex,
     ruleset_version: String,
     redacted_count: u64,
 }
@@ -321,19 +470,69 @@ impl Default for Scrubber {
     }
 }
 
+fn short_digest(secret: &str) -> String {
+    let digest = blake3::hash(secret.as_bytes()).to_hex();
+    digest[..6].to_string()
+}
+
+fn is_entropy_secret_candidate(token: &str, min_len: usize, threshold: f64) -> bool {
+    if token.len() < min_len {
+        return false;
+    }
+    let mut has_upper = false;
+    let mut has_lower = false;
+    let mut has_digit = false;
+    for b in token.bytes() {
+        if b.is_ascii_uppercase() {
+            has_upper = true;
+        } else if b.is_ascii_lowercase() {
+            has_lower = true;
+        } else if b.is_ascii_digit() {
+            has_digit = true;
+        }
+    }
+    if !(has_upper && has_lower && has_digit) {
+        return false;
+    }
+    shannon_entropy(token) >= threshold
+}
+
 impl Scrubber {
     pub fn new() -> Self {
-        Self::with_custom_rules(&[]).expect("valid built-in scrubber rules")
+        Self::with_config(&ScrubConfig::default()).expect("valid built-in scrubber rules")
     }
 
     pub fn with_custom_rules(custom: &[CustomRule]) -> Result<Self, ScrubConfigError> {
+        Self::with_config(&ScrubConfig {
+            rules: custom.to_vec(),
+            entropy: EntropyConfig::default(),
+        })
+    }
+
+    pub fn with_config(config: &ScrubConfig) -> Result<Self, ScrubConfigError> {
         let defs: &[(&str, &str)] = &[
-            ("AWS_KEY", r"\bAKIA[0-9A-Z]{16}\b"),
+            (
+                "PRIVATE_KEY",
+                r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED |PGP )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH |DSA |ENCRYPTED |PGP )?PRIVATE KEY-----",
+            ),
+            (
+                "DB_URL",
+                r#"\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis(?:s)?|amqp(?:s)?|clickhouse)://[^\s:@'"<>]+:[^\s@'"<>]+@[^\s'"<>]+"#,
+            ),
+            ("AWS_KEY", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
             (
                 "GITHUB_TOKEN",
                 // A terminal escape can end in a letter immediately before a token.
-                r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}",
+                r"(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,})",
             ),
+            ("GITLAB_TOKEN", r"\bglpat-[A-Za-z0-9_\-]{20,}\b"),
+            ("SLACK_TOKEN", r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b"),
+            ("ANTHROPIC_KEY", r"\bsk-ant-[A-Za-z0-9_\-]{20,}\b"),
+            (
+                "STRIPE_KEY",
+                r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b",
+            ),
+            ("GOOGLE_API_KEY", r"\bAIza[0-9A-Za-z_\-]{35}\b"),
             ("API_KEY", r"\bsk-(?:proj-)?[A-Za-z0-9_\-]{20,}\b"),
             ("BEARER", r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*\b"),
             (
@@ -350,8 +549,8 @@ impl Scrubber {
             })
             .collect();
 
-        let mut normalized_custom = Vec::with_capacity(custom.len());
-        for item in custom {
+        let mut normalized_custom = Vec::with_capacity(config.rules.len());
+        for item in &config.rules {
             let kind = normalize_kind(&item.kind)?;
             let regex =
                 Regex::new(&item.pattern).map_err(|source| ScrubConfigError::InvalidRegex {
@@ -365,9 +564,25 @@ impl Scrubber {
             rules.push(Rule { kind, regex });
         }
 
+        let env_assignment_regex = Regex::new(
+            r##"\b((?:[A-Z][A-Z0-9_]*_(?:PASSWORD|PASSWD|PWD|SECRET|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|API_KEY|API_TOKEN|CLIENT_SECRET|SIGNING_KEY|ENCRYPTION_KEY|WEBHOOK_SECRET))|(?:PASSWORD|PASSWD|SECRET|PRIVATE_KEY|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN|API_KEY|API_TOKEN|CLIENT_SECRET|SIGNING_KEY|ENCRYPTION_KEY|WEBHOOK_SECRET))(\s*=\s*)(?:"([^"\r\n]{8,})"|'([^'\r\n]{8,})'|([^\s'"#;&|<>]{8,}))"##,
+        )
+        .expect("valid built-in env assignment regex");
+
+        let entropy_token_regex =
+            Regex::new(r"[A-Za-z0-9+/=_\-]{8,}").expect("valid built-in entropy token regex");
+
+        let normalized_cfg = ScrubConfig {
+            rules: normalized_custom,
+            entropy: config.entropy.clone(),
+        };
+
         Ok(Self {
             rules,
-            ruleset_version: compute_ruleset_version(&normalized_custom),
+            env_assignment_regex,
+            entropy: config.entropy.clone(),
+            entropy_token_regex,
+            ruleset_version: compute_config_ruleset_version(&normalized_cfg),
             redacted_count: 0,
         })
     }
@@ -390,16 +605,63 @@ impl Scrubber {
                 .replace_all(&current, |caps: &regex::Captures| {
                     count += 1;
                     let matched = caps.get(0).map(|m| m.as_str()).unwrap_or("");
-                    let digest = blake3::hash(matched.as_bytes()).to_hex();
-                    let short = &digest[..6];
-                    format!("<DTP:REDACTED:{}:{}>", rule.kind, short)
+                    format!("<DTP:REDACTED:{}:{}>", rule.kind, short_digest(matched))
                 })
                 .into_owned();
             self.redacted_count += count;
         }
+
+        let mut env_count = 0u64;
+        current = self
+            .env_assignment_regex
+            .replace_all(&current, |caps: &regex::Captures| {
+                let whole = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                let key = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let sep = caps.get(2).map(|m| m.as_str()).unwrap_or("=");
+                let (quote, val) = if let Some(m) = caps.get(3) {
+                    ("\"", m.as_str())
+                } else if let Some(m) = caps.get(4) {
+                    ("'", m.as_str())
+                } else if let Some(m) = caps.get(5) {
+                    ("", m.as_str())
+                } else {
+                    return whole.to_string();
+                };
+                if val.contains("<DTP:REDACTED:") || val.starts_with('$') || val.starts_with('=') {
+                    return whole.to_string();
+                }
+                env_count += 1;
+                format!(
+                    "{key}{sep}{quote}<DTP:REDACTED:ENV_SECRET:{}>{quote}",
+                    short_digest(val)
+                )
+            })
+            .into_owned();
+        self.redacted_count += env_count;
+
+        if self.entropy.enabled {
+            let min_len = self.entropy.min_len;
+            let threshold = self.entropy.threshold;
+            let mut entropy_count = 0u64;
+            current = self
+                .entropy_token_regex
+                .replace_all(&current, |caps: &regex::Captures| {
+                    let matched = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                    if !is_entropy_secret_candidate(matched, min_len, threshold) {
+                        return matched.to_string();
+                    }
+                    entropy_count += 1;
+                    format!("<DTP:REDACTED:HIGH_ENTROPY:{}>", short_digest(matched))
+                })
+                .into_owned();
+            self.redacted_count += entropy_count;
+        }
+
         current
     }
 }
+
+const MAX_PEM_HOLD_BYTES: usize = 4096;
 
 /// Sliding-window wrapper ensuring secrets split across adjacent PTY chunks are still caught.
 pub struct OverlapScrubber {
@@ -431,6 +693,14 @@ impl OverlapScrubber {
         })
     }
 
+    pub fn with_config(config: &ScrubConfig) -> Result<Self, ScrubConfigError> {
+        Ok(Self {
+            inner: Scrubber::with_config(config)?,
+            tail: String::new(),
+            overlap_bytes: DEFAULT_OVERLAP_BYTES,
+        })
+    }
+
     pub fn ruleset_version(&self) -> &str {
         self.inner.ruleset_version()
     }
@@ -449,12 +719,28 @@ impl OverlapScrubber {
         while !self.tail.is_char_boundary(split_at) {
             split_at -= 1;
         }
+        // Hold open an unclosed PEM private key block (bounded by MAX_PEM_HOLD_BYTES)
+        // so multi-line keys split across PTY chunks are redacted as a single block.
+        if let Some(begin_idx) = self.tail.rfind("-----BEGIN ") {
+            let after_begin = &self.tail[begin_idx..];
+            if after_begin.contains("PRIVATE KEY-----")
+                && !after_begin.contains("-----END ")
+                && after_begin.len() <= MAX_PEM_HOLD_BYTES
+            {
+                split_at = split_at.min(begin_idx);
+            }
+        }
         // Never cut through a currently visible match; retain it until complete.
         for rule in &self.inner.rules {
             for matched in rule.regex.find_iter(&self.tail) {
                 if matched.start() < split_at && matched.end() >= split_at {
                     split_at = matched.start();
                 }
+            }
+        }
+        for matched in self.inner.env_assignment_regex.find_iter(&self.tail) {
+            if matched.start() < split_at && matched.end() >= split_at {
+                split_at = matched.start();
             }
         }
         // Retain the preceding token as well, preserving regex word boundaries and
@@ -474,6 +760,9 @@ impl OverlapScrubber {
                 break;
             }
             split_at -= c.len_utf8();
+        }
+        if split_at == 0 {
+            return String::new();
         }
         let remainder = self.tail.split_off(split_at);
         let prefix = std::mem::replace(&mut self.tail, remainder);
@@ -520,9 +809,80 @@ mod tests {
     #[test]
     fn preserves_normal_code_without_false_positives() {
         let mut s = Scrubber::new();
-        let line = "fn main() { println!(\"hello devtape\"); }";
+        let line = "fn main() { let client_secret = \"demo\"; println!(\"hello devtape postgres://localhost:5432/app\"); }";
         assert_eq!(s.scrub_str(line), line);
         assert_eq!(s.redacted_count(), 0);
+    }
+
+    #[test]
+    fn scrubs_db_urls_pem_keys_cloud_tokens_and_env_assignments() {
+        let mut s = OverlapScrubber::new();
+        let mut out = String::new();
+        out.push_str(&s.push_chunk("url=postgres://admin:Sup3rS3cr3t!@db.internal:5432/prod\n"));
+        out.push_str(&s.push_chunk("anthropic=sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234\n"));
+        out.push_str(&s.push_chunk(
+            "slack=xoxb-1234567890-abcdefghijkl gitlab=glpat-1234567890abcdefghij stripe=sk_live_1234567890abcdefgh\n",
+        ));
+        out.push_str(&s.push_chunk(
+            "DATABASE_PASSWORD=\"my_prod_db_password_99\" REDIS_SECRET=plain_redis_secret_88\n",
+        ));
+        out.push_str(&s.push_chunk("-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEA"));
+        out.push_str(
+            &s.push_chunk("AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY=\n-----END OPENSSH PRIVATE KEY-----\n"),
+        );
+        out.push_str(&s.finish());
+
+        assert!(out.contains("<DTP:REDACTED:DB_URL:"));
+        assert!(!out.contains("Sup3rS3cr3t!"));
+        assert!(out.contains("<DTP:REDACTED:ANTHROPIC_KEY:"));
+        assert!(out.contains("<DTP:REDACTED:SLACK_TOKEN:"));
+        assert!(out.contains("<DTP:REDACTED:GITLAB_TOKEN:"));
+        assert!(out.contains("<DTP:REDACTED:STRIPE_KEY:"));
+        assert!(out.contains("DATABASE_PASSWORD=\"<DTP:REDACTED:ENV_SECRET:"));
+        assert!(out.contains("REDIS_SECRET=<DTP:REDACTED:ENV_SECRET:"));
+        assert!(out.contains("<DTP:REDACTED:PRIVATE_KEY:"));
+        assert!(!out.contains("BEGIN OPENSSH PRIVATE KEY"));
+        assert_eq!(s.redacted_count(), 8);
+    }
+
+    #[test]
+    fn opt_in_entropy_scanning_redacts_random_tokens_without_flagging_hashes_or_code() {
+        let toml = r#"
+            [entropy]
+            enabled = true
+            min_len = 24
+            threshold = 4.1
+
+            [[redact]]
+            kind = "corp_secret"
+            pattern = '\bCORP_[A-Z0-9]{16}\b'
+        "#;
+        let cfg = ScrubConfig::parse_toml(toml).unwrap();
+        assert!(cfg.entropy.enabled);
+        assert_eq!(cfg.entropy.min_len, 24);
+
+        let mut scrubber = OverlapScrubber::with_config(&cfg).unwrap();
+        assert!(scrubber
+            .ruleset_version()
+            .starts_with("dtp-scrub-0.1+custom:"));
+
+        let sha256 = "65db7719f6fbeb25f2df17b127589197ae4dce123fe7369fe239663eadaa8b9a";
+        let snake_ident = "export_archive_with_profile_and_rules_helper";
+        let random_secret = "K9mP2xQ7vL4nR8wT1yZ6bC3fH5jM0pS9";
+        let mut out = scrubber.push_chunk(&format!(
+            "commit={sha256} fn={snake_ident} raw=K9mP2xQ7vL4n"
+        ));
+        out.push_str(&scrubber.push_chunk("R8wT1yZ6bC3fH5jM0pS9\n"));
+        out.push_str(&scrubber.finish());
+
+        assert!(out.contains(sha256), "hex digest must not false-positive");
+        assert!(
+            out.contains(snake_ident),
+            "snake_case identifier must not false-positive"
+        );
+        assert!(!out.contains(random_secret));
+        assert!(out.contains("<DTP:REDACTED:HIGH_ENTROPY:"));
+        assert_eq!(scrubber.redacted_count(), 1);
     }
 
     #[test]
@@ -561,5 +921,6 @@ mod tests {
         assert!(ScrubConfig::parse_toml("[[redact]]\nkind = 'BAD:KIND'\npattern = 'abc'").is_err());
         assert!(ScrubConfig::parse_toml("[[redact]]\nkind = 'OK'\npattern = '('").is_err());
         assert!(ScrubConfig::parse_toml("[[unknown]]\nkind = 'OK'\npattern = 'abc'").is_err());
+        assert!(ScrubConfig::parse_toml("[entropy]\nthreshold = 99.0").is_err());
     }
 }
