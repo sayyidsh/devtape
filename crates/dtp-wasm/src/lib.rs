@@ -4,6 +4,23 @@
 use dtp_codec::{AnsiReplaySanitizer, CodecError, CoreEvent, StreamChannel, TapeArchive};
 use std::collections::HashMap;
 
+fn sanitize_json_strings(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => *s = dtp_codec::sanitize_ansi_for_replay(s),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                sanitize_json_strings(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for val in map.values_mut() {
+                sanitize_json_strings(val);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Sanitize stream sequences incrementally, independently for each span and channel.
 /// The archive's integrity hash still identifies the original serialized archive.
 pub fn sanitize_archive(archive: &mut TapeArchive) {
@@ -28,6 +45,7 @@ pub fn sanitize_archive(archive: &mut TapeArchive) {
                 *data = state.0.push_chunk(data);
                 state.1 = index;
             }
+            CoreEvent::Extension { payload, .. } => sanitize_json_strings(payload),
             _ => {}
         }
     }

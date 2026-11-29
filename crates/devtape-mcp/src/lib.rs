@@ -261,6 +261,17 @@ fn tools() -> Value {
                 },
                 "required": ["query"]
             }
+        },
+        {
+            "name": "tape_get_spans",
+            "description": "Return the causal span tree, durations, exit codes, and OpenTelemetry span attributes",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {"type": "string"},
+                    "failed_only": {"type": "boolean"}
+                }
+            }
         }
     ])
 }
@@ -307,6 +318,23 @@ pub fn handle_backend<B: McpBackend>(backend: &B, req: &Value) -> Option<Value> 
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
 }
 
+fn sanitize_json_strings(value: &mut Value) {
+    match value {
+        Value::String(s) => *s = sanitize_ansi_for_replay(s),
+        Value::Array(items) => {
+            for item in items {
+                sanitize_json_strings(item);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                sanitize_json_strings(val);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn sanitize_archive_events(archive: &mut TapeArchive) {
     let mut sanitizers: BTreeMap<(String, u8), AnsiReplaySanitizer> = BTreeMap::new();
     for env in &mut archive.events {
@@ -323,9 +351,213 @@ fn sanitize_archive_events(archive: &mut TapeArchive) {
             CoreEvent::SpanStart { label, .. } => {
                 *label = sanitize_ansi_for_replay(label);
             }
+            CoreEvent::Extension { payload, .. } => sanitize_json_strings(payload),
             _ => {}
         }
     }
+}
+
+#[derive(Default)]
+struct SpanAccum {
+    parent_span_id: Option<String>,
+    kind: String,
+    label: String,
+    start_seq: Option<u64>,
+    end_seq: Option<u64>,
+    started_at_ms: Option<u64>,
+    duration_ms: Option<u64>,
+    exit_code: Option<i32>,
+    otel_attributes: serde_json::Map<String, Value>,
+    child_span_ids: Vec<String>,
+}
+
+fn normalize_parent_span_id(parent: &Option<String>) -> Option<String> {
+    parent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn build_spans_response(a: &TapeArchive, args: &Value) -> Result<Value, &'static str> {
+    let failed_only = match args.get("failed_only") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or("invalid failed_only")?,
+    };
+
+    let mut order: Vec<String> = Vec::new();
+    let mut spans_map: BTreeMap<String, SpanAccum> = BTreeMap::new();
+
+    for env in &a.events {
+        match &env.event {
+            CoreEvent::SpanStart { kind, label } => {
+                if !spans_map.contains_key(&env.span_id) {
+                    order.push(env.span_id.clone());
+                }
+                let entry = spans_map.entry(env.span_id.clone()).or_default();
+                if entry.parent_span_id.is_none() {
+                    entry.parent_span_id = normalize_parent_span_id(&env.parent_span_id);
+                }
+                entry.kind = kind.clone();
+                entry.label = label.clone();
+                if entry.start_seq.is_none_or(|prev| env.seq < prev) {
+                    entry.start_seq = Some(env.seq);
+                    entry.started_at_ms = Some(env.hlc.physical_ms);
+                }
+            }
+            CoreEvent::SpanEnd {
+                exit_code,
+                duration_ms,
+            } => {
+                if !spans_map.contains_key(&env.span_id) {
+                    order.push(env.span_id.clone());
+                }
+                let entry = spans_map.entry(env.span_id.clone()).or_default();
+                if entry.parent_span_id.is_none() {
+                    entry.parent_span_id = normalize_parent_span_id(&env.parent_span_id);
+                }
+                entry.end_seq = Some(env.seq);
+                entry.exit_code = Some(*exit_code);
+                entry.duration_ms = Some(*duration_ms);
+            }
+            CoreEvent::Extension {
+                extension_id,
+                event_name,
+                payload,
+            } if extension_id == "ext.otel.v1" && event_name == "span_attributes" => {
+                if !spans_map.contains_key(&env.span_id) {
+                    order.push(env.span_id.clone());
+                }
+                let entry = spans_map.entry(env.span_id.clone()).or_default();
+                if entry.parent_span_id.is_none() {
+                    entry.parent_span_id = normalize_parent_span_id(&env.parent_span_id);
+                }
+                if entry.kind.is_empty() {
+                    entry.kind = "otel_span".into();
+                }
+                if entry.label.is_empty() {
+                    entry.label = payload
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                }
+                if entry.start_seq.is_none() {
+                    entry.start_seq = Some(env.seq);
+                    entry.started_at_ms = Some(env.hlc.physical_ms);
+                }
+                if let Some(attrs) = payload.get("attributes").and_then(Value::as_object) {
+                    for (k, v) in attrs {
+                        entry.otel_attributes.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let parent_links: Vec<(String, String)> = order
+        .iter()
+        .filter_map(|span_id| {
+            let pid = spans_map.get(span_id)?.parent_span_id.as_ref()?;
+            if pid != span_id && spans_map.contains_key(pid) {
+                Some((pid.clone(), span_id.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (parent_id, child_id) in parent_links {
+        if let Some(parent) = spans_map.get_mut(&parent_id) {
+            parent.child_span_ids.push(child_id);
+        }
+    }
+
+    let compute_depth = |start_id: &str| -> usize {
+        let mut depth = 0usize;
+        let mut visited: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        visited.insert(start_id);
+        let mut cur = spans_map
+            .get(start_id)
+            .and_then(|s| s.parent_span_id.as_deref());
+        while let Some(pid) = cur {
+            let Some(parent) = spans_map.get(pid) else {
+                break;
+            };
+            if !visited.insert(pid) {
+                break;
+            }
+            depth += 1;
+            cur = parent.parent_span_id.as_deref();
+        }
+        depth
+    };
+
+    let mut ordered_ids: Vec<String> = Vec::with_capacity(order.len());
+    let mut emitted: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    fn visit_dfs(
+        span_id: &str,
+        spans_map: &BTreeMap<String, SpanAccum>,
+        emitted: &mut std::collections::BTreeSet<String>,
+        ordered_ids: &mut Vec<String>,
+    ) {
+        if !emitted.insert(span_id.to_owned()) {
+            return;
+        }
+        ordered_ids.push(span_id.to_owned());
+        if let Some(node) = spans_map.get(span_id) {
+            for child_id in &node.child_span_ids {
+                visit_dfs(child_id, spans_map, emitted, ordered_ids);
+            }
+        }
+    }
+
+    for span_id in &order {
+        let is_root = spans_map
+            .get(span_id)
+            .and_then(|s| s.parent_span_id.as_ref())
+            .is_none_or(|pid| pid == span_id || !spans_map.contains_key(pid));
+        if is_root {
+            visit_dfs(span_id, &spans_map, &mut emitted, &mut ordered_ids);
+        }
+    }
+    for span_id in &order {
+        visit_dfs(span_id, &spans_map, &mut emitted, &mut ordered_ids);
+    }
+
+    let mut out = Vec::new();
+    for span_id in ordered_ids {
+        let Some(node) = spans_map.get(&span_id) else {
+            continue;
+        };
+        if failed_only && node.exit_code.is_none_or(|c| c == 0) {
+            continue;
+        }
+        let depth = compute_depth(&span_id);
+        let status = match node.exit_code {
+            Some(0) => "ok",
+            Some(_) => "error",
+            None => "in_progress",
+        };
+        out.push(json!({
+            "span_id": span_id,
+            "parent_span_id": node.parent_span_id,
+            "depth": depth,
+            "kind": node.kind,
+            "label": node.label,
+            "status": status,
+            "exit_code": node.exit_code,
+            "start_seq": node.start_seq,
+            "end_seq": node.end_seq,
+            "started_at_ms": node.started_at_ms,
+            "duration_ms": node.duration_ms,
+            "otel_attributes": Value::Object(node.otel_attributes.clone()),
+            "child_span_ids": node.child_span_ids,
+        }));
+    }
+
+    Ok(json!({ "spans": out }))
 }
 
 /// Execute a read-only tool against an already decoded archive.
@@ -658,6 +890,7 @@ fn call_with_status(
                 .collect();
             Ok(json!({"matches": chunks}))
         }
+        "tape_get_spans" => build_spans_response(&a, args),
         _ => Err("unknown tool"),
     }
 }
@@ -992,7 +1225,7 @@ mod tests {
         let (_, body) = text.split_once("\r\n\r\n").unwrap();
         let result: Value = serde_json::from_str(body).unwrap();
         assert_eq!(result["id"], 1);
-        assert_eq!(result["result"]["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(result["result"]["tools"].as_array().unwrap().len(), 8);
         let mut output = Vec::new();
         serve(&tape, format!("{request}\n").as_bytes(), &mut output).unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&output).unwrap(), result);
@@ -1067,5 +1300,182 @@ mod tests {
         assert!(serialized.contains("deploy_service"));
         assert!(serialized.contains("<DTP:REDACTED:GITHUB_TOKEN:"));
         assert!(serialized.contains("<DTP:REDACTED:CORP_KEY:"));
+    }
+
+    #[test]
+    fn tape_get_spans_builds_causal_dag_with_otel_and_cycle_guard() {
+        use dtp_codec::{
+            EventEnvelope, ExportProfile, QosMode, RedactionAttestation, TapeManifest,
+        };
+        let osc = "\x1b]52;c;c2VjcmV0\x07";
+        let events = vec![
+            EventEnvelope {
+                seq: 1,
+                hlc: HlcTimestamp {
+                    physical_ms: 1000,
+                    logical: 0,
+                    node_id: 1,
+                },
+                span_id: "sp-root".into(),
+                parent_span_id: None,
+                event: CoreEvent::SpanStart {
+                    kind: "command".into(),
+                    label: format!("zsh{osc}"),
+                },
+            },
+            EventEnvelope {
+                seq: 2,
+                hlc: HlcTimestamp {
+                    physical_ms: 1010,
+                    logical: 0,
+                    node_id: 1,
+                },
+                span_id: "sp-child-ok".into(),
+                parent_span_id: Some("sp-root".into()),
+                event: CoreEvent::SpanStart {
+                    kind: "shell_command".into(),
+                    label: "cargo check".into(),
+                },
+            },
+            EventEnvelope {
+                seq: 3,
+                hlc: HlcTimestamp {
+                    physical_ms: 1030,
+                    logical: 0,
+                    node_id: 1,
+                },
+                span_id: "sp-child-ok".into(),
+                parent_span_id: Some("sp-root".into()),
+                event: CoreEvent::SpanEnd {
+                    exit_code: 0,
+                    duration_ms: 20,
+                },
+            },
+            EventEnvelope {
+                seq: 4,
+                hlc: HlcTimestamp {
+                    physical_ms: 1040,
+                    logical: 0,
+                    node_id: 1,
+                },
+                span_id: "sp-child-fail".into(),
+                parent_span_id: Some("sp-root".into()),
+                event: CoreEvent::SpanStart {
+                    kind: "http_tx".into(),
+                    label: "POST /v1/charges".into(),
+                },
+            },
+            EventEnvelope {
+                seq: 5,
+                hlc: HlcTimestamp {
+                    physical_ms: 1041,
+                    logical: 0,
+                    node_id: 1,
+                },
+                span_id: "sp-child-fail".into(),
+                parent_span_id: Some("sp-root".into()),
+                event: CoreEvent::Extension {
+                    extension_id: "ext.otel.v1".into(),
+                    event_name: "span_attributes".into(),
+                    payload: json!({
+                        "name": "POST /v1/charges",
+                        "attributes": {
+                            "http.response.status_code": 502,
+                            "service.name": format!("payments{osc}")
+                        }
+                    }),
+                },
+            },
+            EventEnvelope {
+                seq: 6,
+                hlc: HlcTimestamp {
+                    physical_ms: 1065,
+                    logical: 0,
+                    node_id: 1,
+                },
+                span_id: "sp-child-fail".into(),
+                parent_span_id: Some("sp-root".into()),
+                event: CoreEvent::SpanEnd {
+                    exit_code: 1,
+                    duration_ms: 25,
+                },
+            },
+            // Synthetic two-node cycle (`cyc-a` <-> `cyc-b`) to prove cycle safety & open-span status.
+            EventEnvelope {
+                seq: 7,
+                hlc: HlcTimestamp {
+                    physical_ms: 1070,
+                    logical: 0,
+                    node_id: 1,
+                },
+                span_id: "cyc-a".into(),
+                parent_span_id: Some("cyc-b".into()),
+                event: CoreEvent::SpanStart {
+                    kind: "otel_span".into(),
+                    label: "cycle-a".into(),
+                },
+            },
+            EventEnvelope {
+                seq: 8,
+                hlc: HlcTimestamp {
+                    physical_ms: 1075,
+                    logical: 0,
+                    node_id: 1,
+                },
+                span_id: "cyc-b".into(),
+                parent_span_id: Some("cyc-a".into()),
+                event: CoreEvent::SpanStart {
+                    kind: "otel_span".into(),
+                    label: "cycle-b".into(),
+                },
+            },
+        ];
+        let manifest = TapeManifest {
+            spec_version: "0.1.0".into(),
+            session_id: "sess_spans".into(),
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            shell: "zsh".into(),
+            qos_mode: QosMode::ZeroStall,
+            export_profile: ExportProfile::Full,
+            extensions: vec!["ext.otel.v1".into()],
+            redaction: RedactionAttestation {
+                ruleset_version: "dtp-scrub-0.1".into(),
+                redacted_count: 0,
+                local_map_excluded: true,
+            },
+        };
+        let archive = TapeArchive::new(manifest, events).unwrap();
+        let all = call(&archive, "tape_get_spans", &json!({})).unwrap();
+        let spans = all["spans"].as_array().unwrap();
+        assert_eq!(spans.len(), 5);
+        assert_eq!(spans[0]["span_id"], "sp-root");
+        assert_eq!(spans[0]["depth"], 0);
+        assert_eq!(spans[0]["label"], "zsh");
+        assert_eq!(spans[0]["status"], "in_progress");
+        assert_eq!(
+            spans[0]["child_span_ids"],
+            json!(["sp-child-ok", "sp-child-fail"])
+        );
+        assert_eq!(spans[1]["span_id"], "sp-child-ok");
+        assert_eq!(spans[1]["depth"], 1);
+        assert_eq!(spans[1]["status"], "ok");
+        assert_eq!(spans[2]["span_id"], "sp-child-fail");
+        assert_eq!(spans[2]["depth"], 1);
+        assert_eq!(spans[2]["status"], "error");
+        assert_eq!(
+            spans[2]["otel_attributes"]["http.response.status_code"],
+            502
+        );
+        assert_eq!(spans[2]["otel_attributes"]["service.name"], "payments");
+        assert!(!all.to_string().contains("c2VjcmV0"));
+
+        let failed = call(&archive, "tape_get_spans", &json!({"failed_only": true})).unwrap();
+        let failed_spans = failed["spans"].as_array().unwrap();
+        assert_eq!(failed_spans.len(), 1);
+        assert_eq!(failed_spans[0]["span_id"], "sp-child-fail");
+        assert_eq!(failed_spans[0]["depth"], 1);
+
+        assert!(call(&archive, "tape_get_spans", &json!({"failed_only": "nope"})).is_err());
     }
 }

@@ -91,6 +91,7 @@ fn mcp_stdio_serves_exact_failing_tape() {
         json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"tape_get_failures"}}),
         json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"tape_get_diff"}}),
         json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"tape_search_logs","arguments":{"query":"hello","channel":"stdout"}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"tape_get_spans","arguments":{"failed_only":true}}}),
     ];
     let mut responses = Vec::new();
     for req in requests {
@@ -127,6 +128,7 @@ fn mcp_stdio_serves_exact_failing_tape() {
             "tape_get_http",
             "tape_get_mcp",
             "tape_search_logs",
+            "tape_get_spans",
         ]
     );
     let payload = |i: usize| {
@@ -188,6 +190,26 @@ fn mcp_stdio_serves_exact_failing_tape() {
     assert_eq!(
         payload(5),
         json!({"matches": [{"seq": 2, "span_id": "span-1", "channel": "stdout", "data": "hello <DTP:REDACTED:BEARER:abc123>"}]})
+    );
+    assert_eq!(
+        payload(6),
+        json!({
+            "spans": [{
+                "span_id": "span-1",
+                "parent_span_id": "parent-1",
+                "depth": 0,
+                "kind": "command",
+                "label": "build",
+                "status": "error",
+                "exit_code": 101,
+                "start_seq": 1,
+                "end_seq": 4,
+                "started_at_ms": 100,
+                "duration_ms": 55,
+                "otel_attributes": {},
+                "child_span_ids": []
+            }]
+        })
     );
     drop(input);
     assert!(child.wait().unwrap().success());

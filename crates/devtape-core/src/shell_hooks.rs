@@ -44,7 +44,8 @@ if [ -z "${_DEVTAPE_HOOK_LOADED:-}" ]; then
     _DEVTAPE_CMD_SEQ=$((_DEVTAPE_CMD_SEQ + 1))
     _DEVTAPE_ACTIVE_ID="$$-${_DEVTAPE_CMD_SEQ}"
     local base="${DTP_SHELL_EVENTS_DIR}/${_DEVTAPE_ACTIVE_ID}"
-    local ts="${EPOCHREALTIME:-$(date +%s)}"
+    local ts
+    LC_NUMERIC=C ts="${EPOCHREALTIME:-$(date +%s)}"
     printf '%s' "$1" > "${base}.cmd" 2>/dev/null || return 0
     printf '%s\n' "${ts}" > "${base}.start.tmp" 2>/dev/null && mv "${base}.start.tmp" "${base}.start" 2>/dev/null || true
   }
@@ -52,7 +53,8 @@ if [ -z "${_DEVTAPE_HOOK_LOADED:-}" ]; then
     local ec=$?
     [ -n "${_DEVTAPE_ACTIVE_ID:-}" ] && [ -n "${DTP_SHELL_EVENTS_DIR:-}" ] && [ -d "${DTP_SHELL_EVENTS_DIR}" ] || return "${ec}"
     local base="${DTP_SHELL_EVENTS_DIR}/${_DEVTAPE_ACTIVE_ID}"
-    local ts="${EPOCHREALTIME:-$(date +%s)}"
+    local ts
+    LC_NUMERIC=C ts="${EPOCHREALTIME:-$(date +%s)}"
     _DEVTAPE_ACTIVE_ID=""
     printf '%s\n%s\n' "${ec}" "${ts}" > "${base}.done.tmp" 2>/dev/null && mv "${base}.done.tmp" "${base}.done" 2>/dev/null || true
     return "${ec}"
@@ -75,7 +77,8 @@ if [ -z "${_DEVTAPE_HOOK_LOADED:-}" ]; then
     local ec=$1
     if [ -n "${_DEVTAPE_ACTIVE_ID:-}" ] && [ -n "${DTP_SHELL_EVENTS_DIR:-}" ] && [ -d "${DTP_SHELL_EVENTS_DIR}" ]; then
       local base="${DTP_SHELL_EVENTS_DIR}/${_DEVTAPE_ACTIVE_ID}"
-      local ts="${EPOCHREALTIME:-$(date +%s)}"
+      local ts
+      LC_NUMERIC=C ts="${EPOCHREALTIME:-$(date +%s)}"
       _DEVTAPE_ACTIVE_ID=""
       printf '%s\n%s\n' "${ec}" "${ts}" > "${base}.done.tmp" 2>/dev/null && mv "${base}.done.tmp" "${base}.done" 2>/dev/null || true
     fi
@@ -87,26 +90,29 @@ if [ -z "${_DEVTAPE_HOOK_LOADED:-}" ]; then
     return "${ec}"
   }
   _devtape_debug_trap() {
-    [ "${_DEVTAPE_AT_PROMPT:-0}" = "1" ] || return 0
-    [ -n "${DTP_SHELL_EVENTS_DIR:-}" ] && [ -d "${DTP_SHELL_EVENTS_DIR}" ] || return 0
+    local _dtp_ec=$?
+    [ "${_DEVTAPE_AT_PROMPT:-0}" = "1" ] || return "${_dtp_ec}"
+    [ -n "${DTP_SHELL_EVENTS_DIR:-}" ] && [ -d "${DTP_SHELL_EVENTS_DIR}" ] || return "${_dtp_ec}"
     case "${BASH_COMMAND}" in
-      _devtape_*) return 0 ;;
+      _devtape_*) return "${_dtp_ec}" ;;
     esac
     _DEVTAPE_AT_PROMPT=0
     _DEVTAPE_CMD_SEQ=$((_DEVTAPE_CMD_SEQ + 1))
     _DEVTAPE_ACTIVE_ID="$$-${_DEVTAPE_CMD_SEQ}"
     local base="${DTP_SHELL_EVENTS_DIR}/${_DEVTAPE_ACTIVE_ID}"
-    local ts="${EPOCHREALTIME:-$(date +%s)}"
-    printf '%s' "${BASH_COMMAND}" > "${base}.cmd" 2>/dev/null || return 0
+    local ts
+    LC_NUMERIC=C ts="${EPOCHREALTIME:-$(date +%s)}"
+    printf '%s' "${BASH_COMMAND}" > "${base}.cmd" 2>/dev/null || return "${_dtp_ec}"
     printf '%s\n' "${ts}" > "${base}.start.tmp" 2>/dev/null && mv "${base}.start.tmp" "${base}.start" 2>/dev/null || true
+    return "${_dtp_ec}"
   }
   _devtape_exit_trap() {
     local ec=$?
     _devtape_flush_done "${ec}"
   }
   PROMPT_COMMAND="_devtape_prompt_cmd${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
-  trap '_devtape_debug_trap' DEBUG
   trap '_devtape_exit_trap' EXIT
+  trap '_devtape_debug_trap' DEBUG
 fi
 "#
         }
@@ -149,8 +155,8 @@ if (-not $Global:_DevTapeHookLoaded) {
                 $Global:_DevTapeLastHistoryId = $hist.Id
                 $id = "$PID-$($hist.Id)"
                 $base = Join-Path $env:DTP_SHELL_EVENTS_DIR $id
-                $startSec = ([DateTimeOffset]$hist.StartExecutionTime).ToUnixTimeMilliseconds() / 1000.0
-                $endSec = ([DateTimeOffset]$hist.EndExecutionTime).ToUnixTimeMilliseconds() / 1000.0
+                $startSec = (([DateTimeOffset]$hist.StartExecutionTime).ToUnixTimeMilliseconds() / 1000.0).ToString("F3", [System.Globalization.CultureInfo]::InvariantCulture)
+                $endSec = (([DateTimeOffset]$hist.EndExecutionTime).ToUnixTimeMilliseconds() / 1000.0).ToString("F3", [System.Globalization.CultureInfo]::InvariantCulture)
                 [System.IO.File]::WriteAllText("$base.cmd", $hist.CommandLine)
                 [System.IO.File]::WriteAllText("$base.start", "$startSec`n")
                 [System.IO.File]::WriteAllText("$base.done", "$realExit`n$endSec`n")
@@ -179,9 +185,32 @@ pub struct CollectedShellHooks {
     pub completed_command_count: usize,
 }
 
-fn parse_epoch_seconds_ms(raw: &str, fallback_ms: u64) -> u64 {
+fn read_lossy(path: &Path) -> String {
+    fs::read(path)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default()
+}
+
+fn normalize_epoch_radix(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Ok(secs_f64) = trimmed.parse::<f64>() {
+    let mut normalized = String::with_capacity(trimmed.len());
+    let mut saw_dot = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_digit() {
+            normalized.push(ch);
+        } else if !saw_dot && !normalized.is_empty() {
+            normalized.push('.');
+            saw_dot = true;
+        } else {
+            break;
+        }
+    }
+    normalized
+}
+
+fn parse_epoch_seconds_ms(raw: &str, fallback_ms: u64) -> u64 {
+    let normalized = normalize_epoch_radix(raw);
+    if let Ok(secs_f64) = normalized.parse::<f64>() {
         if secs_f64.is_finite() && secs_f64 > 1_000_000.0 {
             return (secs_f64 * 1_000.0).round() as u64;
         }
@@ -241,14 +270,16 @@ pub fn collect_shell_hook_events(
         let done_path = dir.join(format!("{id}.done"));
 
         let start_fallback = file_mtime_ms(&start_path);
-        let start_raw = fs::read_to_string(&start_path).unwrap_or_default();
+        let start_raw = read_lossy(&start_path);
         let mut start_ms = parse_epoch_seconds_ms(&start_raw, start_fallback);
         // If shell `date +%s` had whole-second resolution, prefer higher-precision file mtime within the same second.
-        if !start_raw.trim().contains('.') && start_fallback.abs_diff(start_ms) < 1_500 {
+        if !normalize_epoch_radix(&start_raw).contains('.')
+            && start_fallback.abs_diff(start_ms) < 1_500
+        {
             start_ms = start_fallback;
         }
 
-        let cmd_raw = fs::read_to_string(&cmd_path).unwrap_or_default();
+        let cmd_raw = read_lossy(&cmd_path);
         let scrubbed_cmd = sanitize_ansi_for_replay(&scrubber.scrub_str(cmd_raw.trim()));
         if scrubbed_cmd.is_empty() {
             continue;
@@ -257,7 +288,7 @@ pub fn collect_shell_hook_events(
         let end_info = if done_path.is_file() {
             completed_command_count += 1;
             let done_fallback = file_mtime_ms(&done_path).max(start_ms);
-            let done_raw = fs::read_to_string(&done_path).unwrap_or_default();
+            let done_raw = read_lossy(&done_path);
             let mut lines = done_raw.lines();
             let exit_code = lines
                 .next()
@@ -265,7 +296,9 @@ pub fn collect_shell_hook_events(
                 .unwrap_or(0);
             let end_ts_str = lines.next().unwrap_or("");
             let mut end_ms = parse_epoch_seconds_ms(end_ts_str, done_fallback);
-            if !end_ts_str.trim().contains('.') && done_fallback.abs_diff(end_ms) < 1_500 {
+            if !normalize_epoch_radix(end_ts_str).contains('.')
+                && done_fallback.abs_diff(end_ms) < 1_500
+            {
                 end_ms = done_fallback;
             }
             Some((end_ms.max(start_ms), exit_code))

@@ -163,6 +163,9 @@ mod tests {
         for item in [
             "All",
             "Failures",
+            "Spans",
+            "OTel",
+            "ext.otel.v1",
             "Stdout",
             "Stdin",
             "Git",

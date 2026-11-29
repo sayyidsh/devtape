@@ -12,8 +12,8 @@
 <section id="dropzone"><p>Drop a .tape or JSON archive here, choose a file, or try the interactive demo session.</p><div class="actions"><input id="file" type="file" accept=".tape,.json,application/json"><button id="sample" type="button">Load Sample Failing Tape</button></div></section>
 <p id="message" role="status"></p>
 <section><h2>Manifest &amp; Redaction Attestation</h2><pre id="manifest">Open a recording to begin.</pre></section>
-<section><div class="filters" id="tabs" role="tablist"><button type="button" aria-pressed="true">Timeline</button><button type="button" aria-pressed="false">HTTP</button><button type="button" aria-pressed="false">MCP</button><button type="button" aria-pressed="false">Git</button><button type="button" aria-pressed="false">CI</button></div><input class="search" id="search" type="search" placeholder="Search events and streams" aria-label="Search events and streams"><span id="search-count">0 matches</span> <button id="search-clear" type="button">Clear</button> <button id="search-next" type="button">Next match</button><div id="timeline-controls"><h2>Timeline</h2><div class="filters" id="filters">
-<button type="button" aria-pressed="true">All</button><button type="button" aria-pressed="false">Failures</button><button type="button" aria-pressed="false">Stdout</button><button type="button" aria-pressed="false">Stdin</button><button type="button" aria-pressed="false">Git</button><button type="button" aria-pressed="false">HTTP</button><button type="button" aria-pressed="false">MCP</button><button type="button" aria-pressed="false">DropMarkers</button>
+<section><div class="filters" id="tabs" role="tablist"><button type="button" aria-pressed="true">Timeline</button><button type="button" aria-pressed="false">Spans</button><button type="button" aria-pressed="false">HTTP</button><button type="button" aria-pressed="false">MCP</button><button type="button" aria-pressed="false">Git</button><button type="button" aria-pressed="false">CI</button></div><input class="search" id="search" type="search" placeholder="Search events and streams" aria-label="Search events and streams"><span id="search-count">0 matches</span> <button id="search-clear" type="button">Clear</button> <button id="search-next" type="button">Next match</button><div id="timeline-controls"><h2>Timeline</h2><div class="filters" id="filters">
+<button type="button" aria-pressed="true">All</button><button type="button" aria-pressed="false">Failures</button><button type="button" aria-pressed="false">Spans</button><button type="button" aria-pressed="false">OTel</button><button type="button" aria-pressed="false">Stdout</button><button type="button" aria-pressed="false">Stdin</button><button type="button" aria-pressed="false">Git</button><button type="button" aria-pressed="false">HTTP</button><button type="button" aria-pressed="false">MCP</button><button type="button" aria-pressed="false">DropMarkers</button>
 </div><label for="timeline">Show events through <span id="position">0</span></label><input id="timeline" type="range" min="0" max="0" value="0"></div><div id="events"></div></section>
 </main><script id="devtape-embedded-tape" type="application/json"></script><script>
 'use strict';
@@ -36,7 +36,7 @@ const SAMPLE_TAPE = {
     shell: 'zsh',
     qos_mode: 'zero_stall',
     export_profile: 'full',
-    extensions: ['ext.git.v1', 'ext.http.v1', 'ext.mcp.v1'],
+    extensions: ['ext.git.v1', 'ext.http.v1', 'ext.mcp.v1', 'ext.otel.v1'],
     redaction: {
       ruleset_version: 'dtp-scrub-0.1',
       redacted_count: 3,
@@ -49,14 +49,17 @@ const SAMPLE_TAPE = {
     {seq:2,hlc:{physical_ms:1763980000120,logical:0,node_id:1},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'span_start',kind:'command',label:'cargo test --test checkout_flow'}},
     {seq:3,hlc:{physical_ms:1763980000150,logical:0,node_id:3},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'stream_chunk',channel:'stdin',data:'export STRIPE_KEY=<DTP:REDACTED:API_KEY:4e91c2>\n'}},
     {seq:4,hlc:{physical_ms:1763980000210,logical:0,node_id:2},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'stream_chunk',channel:'stdout',data:'running 3 tests\ntest checkout::idempotency_check ... ok\ntest checkout::webhook_signature ... FAILED\n'}},
-    {seq:5,hlc:{physical_ms:1763980000280,logical:0,node_id:10},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'extension',extension_id:'ext.http.v1',event_name:'http_exchange',payload:{method:'POST',url:'http://127.0.0.1:4123/v1/charges',request_headers:[{name:'Host',value:'127.0.0.1:4123'},{name:'Authorization',value:'<DTP:REDACTED:BEARER:81c0f9>'}],response_headers:[{name:'Content-Type',value:'application/json'}],request_body:'{"amount":4900,"currency":"usd"}',response_body:'{"error":"signature_Verification_failed"}',request_body_truncated:false,response_body_truncated:false,status:502,latency_ms:18,request_bytes:32,response_bytes:41,bytes:73}}},
-    {seq:6,hlc:{physical_ms:1763980000300,logical:0,node_id:3},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'extension',extension_id:'ext.mcp.v1',event_name:'mcp_exchange',payload:{server:'payments-mcp',id:7,method:'tools/call',tool_name:'verify_webhook_secret',status:'error',is_error:true,latency_ms:24,params:{name:'verify_webhook_secret',arguments:{api_key:'<DTP:REDACTED:API_KEY:4e91c2>'}},response:{content:[{type:'text',text:'upstream signature mismatch (HTTP 502)'}],isError:true},truncated:false}}},
-    {seq:7,hlc:{physical_ms:1763980000320,logical:0,node_id:4},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'stream_chunk',channel:'stderr',data:'thread \'checkout::webhook_signature\' panicked at src/checkout.rs:142:9:\nassertion `left == right` failed: upstream loopback returned HTTP 502\n'}},
-    {seq:8,hlc:{physical_ms:1763980000350,logical:0,node_id:2},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'drop_marker',bytes_dropped:16384,reason:'qos0_channel_backpressure'}},
-    {seq:9,hlc:{physical_ms:1763980000410,logical:0,node_id:1},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'span_end',exit_code:101,duration_ms:290}},
-    {seq:10,hlc:{physical_ms:1763980000430,logical:0,node_id:1},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'state_snapshot',tree_blake3:'3b9a841e77c0f1d2e3a4b5c6d7e8f90112233445566778899aabbccddeeff012',changed_files:['src/checkout.rs','tests/checkout_flow.rs']}},
-    {seq:11,hlc:{physical_ms:1763980000431,logical:1,node_id:1},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'extension',extension_id:'ext.git.v1',event_name:'shadow_snapshot',payload:{snapshot_id:'snap_01',git_tree_oid:'4b825dc642cb6eb9a060e54bf8d69288fbee4904',head_oid:'a912bb975fe986d7928d5236fd4ec30b8f410921',branch:'main'}}},
-    {seq:12,hlc:{physical_ms:1763980000450,logical:0,node_id:1},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'session_end',total_events:12,duration_ms:350}}
+    {seq:5,hlc:{physical_ms:1763980000262,logical:0,node_id:10},span_id:'sp_8f12a0c4e91b0002',parent_span_id:'sp_8f12a0c4e91b0001',event:{type:'span_start',kind:'http_tx',label:'POST /v1/charges'}},
+    {seq:6,hlc:{physical_ms:1763980000263,logical:1,node_id:10},span_id:'sp_8f12a0c4e91b0002',parent_span_id:'sp_8f12a0c4e91b0001',event:{type:'extension',extension_id:'ext.otel.v1',event_name:'span_attributes',payload:{name:'POST /v1/charges',attributes:{'http.request.method':'POST','url.full':'http://127.0.0.1:4123/v1/charges','http.response.status_code':502,'service.name':'payment-service'}}}},
+    {seq:7,hlc:{physical_ms:1763980000280,logical:0,node_id:10},span_id:'sp_8f12a0c4e91b0002',parent_span_id:'sp_8f12a0c4e91b0001',event:{type:'extension',extension_id:'ext.http.v1',event_name:'http_exchange',payload:{method:'POST',url:'http://127.0.0.1:4123/v1/charges',request_headers:[{name:'Host',value:'127.0.0.1:4123'},{name:'Authorization',value:'<DTP:REDACTED:BEARER:81c0f9>'}],response_headers:[{name:'Content-Type',value:'application/json'}],request_body:'{"amount":4900,"currency":"usd"}',response_body:'{"error":"signature_Verification_failed"}',request_body_truncated:false,response_body_truncated:false,status:502,latency_ms:18,request_bytes:32,response_bytes:41,bytes:73}}},
+    {seq:8,hlc:{physical_ms:1763980000281,logical:1,node_id:10},span_id:'sp_8f12a0c4e91b0002',parent_span_id:'sp_8f12a0c4e91b0001',event:{type:'span_end',exit_code:1,duration_ms:18}},
+    {seq:9,hlc:{physical_ms:1763980000300,logical:0,node_id:3},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'extension',extension_id:'ext.mcp.v1',event_name:'mcp_exchange',payload:{server:'payments-mcp',id:7,method:'tools/call',tool_name:'verify_webhook_secret',status:'error',is_error:true,latency_ms:24,params:{name:'verify_webhook_secret',arguments:{api_key:'<DTP:REDACTED:API_KEY:4e91c2>'}},response:{content:[{type:'text',text:'upstream signature mismatch (HTTP 502)'}],isError:true},truncated:false}}},
+    {seq:10,hlc:{physical_ms:1763980000320,logical:0,node_id:4},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'stream_chunk',channel:'stderr',data:'thread \'checkout::webhook_signature\' panicked at src/checkout.rs:142:9:\nassertion `left == right` failed: upstream loopback returned HTTP 502\n'}},
+    {seq:11,hlc:{physical_ms:1763980000350,logical:0,node_id:2},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'drop_marker',bytes_dropped:16384,reason:'qos0_channel_backpressure'}},
+    {seq:12,hlc:{physical_ms:1763980000410,logical:0,node_id:1},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'span_end',exit_code:101,duration_ms:290}},
+    {seq:13,hlc:{physical_ms:1763980000430,logical:0,node_id:1},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'state_snapshot',tree_blake3:'3b9a841e77c0f1d2e3a4b5c6d7e8f90112233445566778899aabbccddeeff012',changed_files:['src/checkout.rs','tests/checkout_flow.rs']}},
+    {seq:14,hlc:{physical_ms:1763980000431,logical:1,node_id:1},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'extension',extension_id:'ext.git.v1',event_name:'shadow_snapshot',payload:{snapshot_id:'snap_01',git_tree_oid:'4b825dc642cb6eb9a060e54bf8d69288fbee4904',head_oid:'a912bb975fe986d7928d5236fd4ec30b8f410921',branch:'main'}}},
+    {seq:15,hlc:{physical_ms:1763980000450,logical:0,node_id:1},span_id:'sp_8f12a0c4e91b0001',parent_span_id:null,event:{type:'session_end',total_events:15,duration_ms:350}}
   ]
 };
 function showError(error) { byId('message').textContent = String(error); }
@@ -75,6 +78,8 @@ function present(data, verification = 'json') {
 function matches(item) {
  const e=item.event || {}; switch(active) {
   case 'Failures': return e.type === 'span_end' && e.exit_code !== 0;
+  case 'Spans': return e.type === 'span_start' || e.type === 'span_end' || e.extension_id === 'ext.otel.v1';
+  case 'OTel': return e.extension_id === 'ext.otel.v1';
   case 'Stdout': return e.type === 'stream_chunk' && e.channel === 'stdout';
   case 'Stdin': return e.type === 'stream_chunk' && e.channel === 'stdin';
   case 'Git': return e.extension_id === 'ext.git.v1' || e.type === 'state_snapshot';
@@ -90,11 +95,80 @@ function addPill(parent, text, isError) {
  span.textContent = text;
  parent.appendChild(span);
 }
+function buildSpans(events) {
+ const map = new Map(), order = [];
+ for (const item of events) {
+  const e = item.event || {}, id = item.span_id;
+  if (!id || (e.type !== 'span_start' && e.type !== 'span_end' && !(e.extension_id === 'ext.otel.v1' && e.event_name === 'span_attributes'))) continue;
+  if (!map.has(id)) {
+   order.push(id);
+   map.set(id, {span_id:id,parent_span_id:null,depth:0,kind:'',label:'',status:'in_progress',exit_code:null,start_seq:null,end_seq:null,started_at_ms:null,duration_ms:null,otel_attributes:{},child_span_ids:[]});
+  }
+  const s = map.get(id);
+  if (!s.parent_span_id && item.parent_span_id) s.parent_span_id = String(item.parent_span_id);
+  if (e.type === 'span_start') {
+   s.kind = e.kind || ''; s.label = e.label || '';
+   if (s.start_seq === null || item.seq < s.start_seq) { s.start_seq = item.seq; s.started_at_ms = item.hlc ? item.hlc.physical_ms : null; }
+  } else if (e.type === 'span_end') {
+   s.end_seq = item.seq; s.exit_code = typeof e.exit_code === 'number' ? e.exit_code : 0;
+   s.duration_ms = typeof e.duration_ms === 'number' ? e.duration_ms : null;
+   s.status = s.exit_code === 0 ? 'ok' : 'error';
+  } else if (e.extension_id === 'ext.otel.v1' && e.event_name === 'span_attributes') {
+   const p = e.payload || {};
+   if (!s.kind) s.kind = 'otel_span';
+   if (!s.label && p.name) s.label = String(p.name);
+   if (s.start_seq === null) { s.start_seq = item.seq; s.started_at_ms = item.hlc ? item.hlc.physical_ms : null; }
+   if (p.attributes && typeof p.attributes === 'object') Object.assign(s.otel_attributes, p.attributes);
+  }
+ }
+ for (const id of order) {
+  const s = map.get(id), pid = s.parent_span_id;
+  if (pid && pid !== id && map.has(pid)) map.get(pid).child_span_ids.push(id);
+ }
+ for (const id of order) {
+  let d = 0, cur = map.get(id).parent_span_id; const seen = new Set([id]);
+  while (cur && map.has(cur) && !seen.has(cur)) { seen.add(cur); d++; cur = map.get(cur).parent_span_id; }
+  map.get(id).depth = d;
+ }
+ const out = [], visited = new Set();
+ const visit = id => {
+  if (visited.has(id) || !map.has(id)) return;
+  visited.add(id); const s = map.get(id); out.push(s);
+  for (const cid of s.child_span_ids) visit(cid);
+ };
+ for (const id of order) {
+  const pid = map.get(id).parent_span_id;
+  if (!pid || pid === id || !map.has(pid)) visit(id);
+ }
+ for (const id of order) visit(id);
+ return out;
+}
 function render() {
  const root=byId('events'); root.replaceChildren();
  byId('timeline-controls').hidden = tab !== 'Timeline';
  const max=Number(byId('timeline').value), query=byId('search').value.toLocaleLowerCase();
  byId('position').textContent=String(max);
+ let count=0;
+ if (tab === 'Spans') {
+  for (const s of (archive ? buildSpans(archive.events) : [])) {
+   const text=JSON.stringify(s,null,2); if (!text.toLocaleLowerCase().includes(query)) continue;
+   const article=document.createElement('article');
+   if (s.depth > 0) { article.style.paddingLeft=`${Math.min(s.depth, 8) * 20}px`; article.style.borderLeft='2px solid #344452'; }
+   const bar=document.createElement('div');
+   addPill(bar, s.depth > 0 ? `depth=${s.depth}` : 'root', false);
+   if (s.kind) addPill(bar, s.kind, false);
+   if (s.label) addPill(bar, s.label, false);
+   addPill(bar, s.exit_code === null ? 'in_progress' : `exit=${s.exit_code}`, s.status === 'error');
+   if (typeof s.duration_ms === 'number') addPill(bar, `${s.duration_ms} ms`, false);
+   if (s.parent_span_id) addPill(bar, `parent=${s.parent_span_id}`, false);
+   const attrCount=Object.keys(s.otel_attributes || {}).length;
+   if (attrCount > 0) addPill(bar, `otel:${attrCount}`, false);
+   article.appendChild(bar);
+   const pre=document.createElement('pre'); pre.textContent=text; article.appendChild(pre); root.appendChild(article); count++;
+  }
+  byId('search-count').textContent=`${query ? count : 0} matches`; matchIndex=-1;
+  return;
+ }
  const items=archive ? (tab === 'Timeline' ? archive.events.slice(0,max).filter(matches) : archive.events.filter(item => {
   const e=item.event || {};
   return tab === 'HTTP' ? e.extension_id === 'ext.http.v1' && e.event_name === 'http_exchange' :
@@ -102,7 +176,6 @@ function render() {
    tab === 'Git' ? e.type === 'state_snapshot' || e.extension_id === 'ext.git.v1' :
    e.extension_id === 'ext.ci.v1' && e.event_name === 'ci_context';
  })) : [];
- let count=0;
  for (const item of items) {
   const e=item.event || {}, p=e.payload || {};
   const data=tab === 'Timeline' ? item : {seq:item.seq, type:e.type, event_name:e.event_name, ...p, ...(e.type === 'state_snapshot' ? e : {})};
