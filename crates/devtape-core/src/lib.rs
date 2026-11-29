@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Single-writer SQLite WAL session store and privacy-profile exporter.
 mod analysis;
+mod interop;
 pub use analysis::{
     build_replay_plan, diff_archives, search_archive, EventCountDelta, GitDiffSummary,
     HttpExchangeDiff, ReplayChannelFilter, ReplayOptions, ReplayPayload, ReplayStep, SearchMatch,
@@ -10,6 +11,7 @@ use devtape_scrub::{CustomRule, ScrubConfig, Scrubber, RULESET_VERSION};
 use dtp_codec::{
     CoreEvent, EventEnvelope, ExportProfile, StreamChannel, TapeArchive, TapeManifest,
 };
+pub use interop::{import_to_archive, render_asciicast_v2, ImportFormat, ImportReport};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -35,6 +37,8 @@ pub enum CoreError {
     Actor(String),
     #[error("scrub config: {0}")]
     ScrubConfig(#[from] devtape_scrub::ScrubConfigError),
+    #[error("import error: {0}")]
+    Import(String),
     #[error("session not found: {0}")]
     NotFound(String),
 }

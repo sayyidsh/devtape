@@ -190,7 +190,7 @@ enum Commands {
         #[arg(long)]
         db: Option<PathBuf>,
     },
-    /// Export a stored session with a privacy profile.
+    /// Export a stored session or .tape archive with a privacy profile (tape, html, or asciicast).
     Export {
         session_id: String,
         #[arg(long, default_value = "full")]
@@ -204,6 +204,29 @@ enum Commands {
         #[arg(long)]
         db: Option<PathBuf>,
         #[arg(long)]
+        out: PathBuf,
+    },
+    /// Import an external session trace (asciinema v2/v3 .cast, OpenTelemetry OTLP/JSON, or mcp-jsonl) into a .tape archive.
+    Import {
+        /// Path to the external trace file (.cast, .json, or .jsonl).
+        input: PathBuf,
+        /// Source format: auto, asciicast, otlp, or mcp-jsonl.
+        #[arg(long, default_value = "auto")]
+        format: String,
+        /// Optional explicit session ID for the imported archive.
+        #[arg(long)]
+        session_id: Option<String>,
+        /// Optional SQLite session database path to also index the imported archive.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Optional .devtape.toml custom redaction config file (auto-discovered if omitted).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Emit machine-readable JSON import report.
+        #[arg(long)]
+        json: bool,
+        /// Output .tape archive path.
+        #[arg(short, long)]
         out: PathBuf,
     },
     /// Capture the current Git working tree using a private index.
@@ -1309,8 +1332,16 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                 "trace-only" | "trace_only" => ExportProfile::TraceOnly,
                 _ => return Err(format!("unknown profile: {profile}").into()),
             };
-            if format != "tape" && format != "html" {
-                return Err(format!("unknown format: {format}").into());
+            let fmt_norm = format.trim().to_ascii_lowercase();
+            if fmt_norm != "tape"
+                && fmt_norm != "html"
+                && fmt_norm != "asciicast"
+                && fmt_norm != "cast"
+            {
+                return Err(format!(
+                    "unknown format: {format} (expected 'tape', 'html', or 'asciicast')"
+                )
+                .into());
             }
             let scrub_config = load_scrub_config(config.as_deref())?;
             let (archive, report) = if Path::new(&session_id).is_file() {
@@ -1331,10 +1362,54 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             if review {
                 eprintln!("{}", serde_json::to_string_pretty(&report)?);
             }
-            if format == "html" {
+            if fmt_norm == "html" {
                 fs::write(out, devtape_ui::render_standalone_html(archive)?)?;
+            } else if fmt_norm == "asciicast" || fmt_norm == "cast" {
+                fs::write(out, devtape_core::render_asciicast_v2(&archive)?)?;
             } else {
                 fs::write(out, archive.encode()?)?;
+            }
+        }
+        Commands::Import {
+            input,
+            format,
+            session_id,
+            db,
+            config,
+            json,
+            out,
+        } => {
+            let import_fmt = devtape_core::ImportFormat::parse(&format)?;
+            let scrub_config = load_scrub_config(config.as_deref())?;
+            let raw = fs::read_to_string(&input)?;
+            let (archive, report) = devtape_core::import_to_archive(
+                &raw,
+                import_fmt,
+                &scrub_config,
+                session_id.as_deref(),
+            )?;
+            if let Some(db_path) = db {
+                let store = open_store(Some(db_path))?;
+                store.store_archive(&archive)?;
+                store.close()?;
+            }
+            let encoded = archive.encode()?;
+            if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&out, &encoded)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Imported {} -> {} (session={}, events={}, secrets_scrubbed={}, bytes={})",
+                    report.source_format,
+                    out.display(),
+                    report.session_id,
+                    report.events_emitted,
+                    report.redacted_count,
+                    encoded.len()
+                );
             }
         }
         Commands::Snapshot { repo, label } => println!(
