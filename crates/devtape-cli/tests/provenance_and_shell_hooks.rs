@@ -221,7 +221,7 @@ $base1 = Join-Path $env:DTP_SHELL_EVENTS_DIR $id1
 [System.IO.File]::WriteAllText("$base1.cmd", "Write-Output sk-proj-1234567890abcdefghijklmno")
 [System.IO.File]::WriteAllText("$base1.start", "1764010000.100`n")
 Set-Content -Path "app.txt" -Value "midway-v1"
-Start-Sleep -Milliseconds 300
+Start-Sleep -Milliseconds 500
 [System.IO.File]::WriteAllText("$base1.done", "0`n1764010000.250`n")
 
 $id2 = "$PID-2"
@@ -230,6 +230,7 @@ $base2 = Join-Path $env:DTP_SHELL_EVENTS_DIR $id2
 [System.IO.File]::WriteAllText("$base2.start", "1764010000.300`n")
 Set-Content -Path "app.txt" -Value "final-v2"
 [System.IO.File]::WriteAllText("$base2.done", "7`n1764010000.380`n")
+exit 7
 "#,
         );
         fs::write(dir.path().join("run_hooked.ps1"), ps_script).unwrap();
