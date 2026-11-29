@@ -235,3 +235,27 @@ Thread: https://x.com/sayyid_sh/status/2125227587144159273
 > • `devtape snapshots`, `snapshot-diff`, `rewind --ago 5m` & selective `--path` restore (with byte-exact `undo-rewind`)
 > • Hybrid secret scrubbing v2: DB URLs, split PEM keys, `.env` secrets & opt-in `[entropy]` scanning in `.devtape.toml`
 > • 18 golden conformance vectors across Rust, WASM & Python: https://sayyidsh.github.io/devtape/
+
+---
+
+## 9. v0.7.0 Live Thread Updates (Show HN & X)
+
+### Show HN follow-up
+
+Thread: https://news.ycombinator.com/item?id=50628581
+
+> DevTape v0.7.0 is live across Homebrew (`brew install sayyidsh/tap/devtape`), crates.io (`cargo install devtape-cli` / `cargo add dtp-codec`), npm (`npm i devtape-dtp-wasm` with provenance), and PyPI (`pip install devtape-dtp`), verified against 19 golden conformance vectors across Rust, WebAssembly, and Python.
+>
+> What landed in v0.7.0:
+> - Cryptographic `.tape` provenance signing & verification: `devtape keygen`, `devtape sign`, and `devtape verify --pub <key.pub> --require-signature` provide multi-signer Ed25519 `.tape.sig` bundles (`dtp-sig-v1`) over domain-separated (`DTP-SIG-v1`) length-prefixed `integrity_blake3`, `session_id`, and `RedactionAttestation` metadata for tamper-evident CI and compliance evidence.
+> - Shell command-boundary hooks & mid-session auto-snapshots: `devtape shell-hook <zsh|bash|fish|pwsh>` and `devtape record --shell-hooks [--auto-snapshot]` emit scrubbed per-command `shell_command` child spans (`parent_span_id`) and deduplicated working-tree shadow snapshots across interactive shell commands.
+> - Causal Span DAG inspection (`tape_get_spans` & Viewer v2 Spans tab): `devtape mcp` (`--tape` and `--live`) exposes an 8th `tape_get_spans` tool correlating `SpanStart`, `SpanEnd`, and OpenTelemetry `ext.otel.v1` `span_attributes` into a cycle-safe causal tree (`depth`, `child_span_ids`, `failed_only`), alongside a new `Spans` tab and `OTel` filter in Viewer v2.
+
+### X follow-up
+
+Thread: https://x.com/sayyid_sh/status/2125227587144159273
+
+> DevTape v0.7.0 is out across Homebrew, crates.io, npm (`devtape-dtp-wasm`), and PyPI (`devtape-dtp`):
+> • Ed25519 provenance signing: `devtape keygen`, `sign` (multi-signer `.tape.sig`) & `verify --pub`
+> • `devtape shell-hook` (`zsh`/`bash`/`fish`/`pwsh`) + `record --shell-hooks --auto-snapshot` per-command spans & checkpoints
+> • `tape_get_spans` causal DAG MCP tool + Viewer v2 `Spans` & `OTel` views: https://sayyidsh.github.io/devtape/

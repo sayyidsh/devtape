@@ -4,7 +4,7 @@ import { initDtpWasm, decodeTape, decode_and_sanitize_tape_json } from './index.
 const dir = new URL('../../spec/conformance/', import.meta.url);
 const manifest = JSON.parse(await readFile(new URL('manifest.json', dir), 'utf8'));
 await initDtpWasm();
-assert.equal(manifest.length, 18);
+assert.equal(manifest.length, 19);
 let valid = 0, invalid = 0;
 for (const vector of manifest) {
   const bytes = await readFile(new URL(vector.filename, dir));
@@ -22,13 +22,18 @@ for (const vector of manifest) {
       assert.ok(decoded.events.some(e => e.event.extension_id === 'ext.otel.v1'));
       assert.ok(decoded.events.some(e => e.event.extension_id === 'ext.http.v1'));
     }
+    if (vector.filename === '19_hooked_shell_spans_and_otel_dag.tape') {
+      assert.deepEqual(decoded.manifest.extensions, ['ext.git.v1', 'ext.otel.v1']);
+      assert.ok(decoded.events.some(e => e.event.kind === 'shell_command' && e.parent_span_id === 'sp_root_01'));
+      assert.ok(decoded.events.some(e => e.span_id === 'sp_otel_child_01' && e.parent_span_id === 'sp_sh_cmd_01'));
+    }
     valid++;
   } else {
     assert.throws(() => decode_and_sanitize_tape_json(bytes), undefined, vector.filename);
     invalid++;
   }
 }
-assert.equal(valid, 12); assert.equal(invalid, 6);
+assert.equal(valid, 13); assert.equal(invalid, 6);
 const wrapped = await readFile(new URL('01_minimal_session.tape', dir));
 wrapped.writeBigUInt64BE(1n << 32n, 8);
 assert.throws(() => decode_and_sanitize_tape_json(wrapped));

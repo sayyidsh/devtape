@@ -331,6 +331,146 @@ fn generate_and_validate_conformance_vectors() {
         "otlp_import_and_hybrid_scrub".into(),
         otlp_archive.encode().unwrap(),
     ));
+
+    let mut dag_manifest = manifest();
+    dag_manifest.session_id = "vector-19-spans-dag".into();
+    dag_manifest.extensions = vec!["ext.git.v1".into(), "ext.otel.v1".into()];
+    dag_manifest.redaction.ruleset_version = "dtp-scrub-0.1+custom:9e4b2c".into();
+    dag_manifest.redaction.redacted_count = 1;
+    let span_env =
+        |seq: u64, span_id: &str, parent: Option<&str>, event: CoreEvent| EventEnvelope {
+            seq,
+            hlc: HlcTimestamp {
+                physical_ms: 2_000 + seq,
+                logical: 0,
+                node_id: 1,
+            },
+            span_id: span_id.into(),
+            parent_span_id: parent.map(str::to_owned),
+            event,
+        };
+    let dag_events = vec![
+        span_env(
+            1,
+            "sp_root_01",
+            None,
+            CoreEvent::SessionStart {
+                sanitized_cwd: "~/projects/api".into(),
+                env_fingerprint: "dtp-v0.7".into(),
+            },
+        ),
+        span_env(
+            2,
+            "sp_root_01",
+            None,
+            CoreEvent::SpanStart {
+                kind: "command".into(),
+                label: "zsh".into(),
+            },
+        ),
+        span_env(
+            3,
+            "sp_sh_cmd_01",
+            Some("sp_root_01"),
+            CoreEvent::SpanStart {
+                kind: "shell_command".into(),
+                label: "cargo test -- <DTP:REDACTED:API_KEY:a4c891>".into(),
+            },
+        ),
+        span_env(
+            4,
+            "sp_otel_child_01",
+            Some("sp_sh_cmd_01"),
+            CoreEvent::SpanStart {
+                kind: "otel_span".into(),
+                label: "db.migrate".into(),
+            },
+        ),
+        span_env(
+            5,
+            "sp_otel_child_01",
+            Some("sp_sh_cmd_01"),
+            CoreEvent::Extension {
+                extension_id: "ext.otel.v1".into(),
+                event_name: "span_attributes".into(),
+                payload: serde_json::json!({
+                    "name": "db.migrate",
+                    "attributes": {
+                        "db.system": "postgresql",
+                        "service.name": "api-worker"
+                    }
+                }),
+            },
+        ),
+        span_env(
+            6,
+            "sp_otel_child_01",
+            Some("sp_sh_cmd_01"),
+            CoreEvent::SpanEnd {
+                exit_code: 1,
+                duration_ms: 19,
+            },
+        ),
+        span_env(
+            7,
+            "sp_sh_cmd_01",
+            Some("sp_root_01"),
+            CoreEvent::SpanEnd {
+                exit_code: 101,
+                duration_ms: 48,
+            },
+        ),
+        span_env(
+            8,
+            "sp_root_01",
+            None,
+            CoreEvent::StateSnapshot {
+                tree_blake3: "4f1e2d3c4b5a69788796a5b4c3d2e1f00112233445566778899aabbccddeeff0"
+                    .into(),
+                changed_files: vec!["migrations/001_init.sql".into()],
+            },
+        ),
+        span_env(
+            9,
+            "sp_root_01",
+            None,
+            CoreEvent::Extension {
+                extension_id: "ext.git.v1".into(),
+                event_name: "shadow_snapshot".into(),
+                payload: serde_json::json!({
+                    "snapshot_id": "auto_snap_01",
+                    "git_tree_oid": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+                    "head_oid": "a912bb975fe986d7928d5236fd4ec30b8f410921",
+                    "branch": "main"
+                }),
+            },
+        ),
+        span_env(
+            10,
+            "sp_root_01",
+            None,
+            CoreEvent::SpanEnd {
+                exit_code: 101,
+                duration_ms: 52,
+            },
+        ),
+        span_env(
+            11,
+            "sp_root_01",
+            None,
+            CoreEvent::SessionEnd {
+                total_events: 11,
+                duration_ms: 55,
+            },
+        ),
+    ];
+    let dag_archive = TapeArchive::new(dag_manifest, dag_events).unwrap();
+    vectors.push((
+        "19_hooked_shell_spans_and_otel_dag.tape".into(),
+        "valid".into(),
+        "hooked_shell_spans_and_otel_dag".into(),
+        dag_archive.encode().unwrap(),
+    ));
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/conformance");
     fs::create_dir_all(&dir).unwrap();
     let mut index = Vec::new();

@@ -88,5 +88,10 @@
     "description": "otlp_import_and_hybrid_scrub",
     "expected": "valid",
     "filename": "18_otlp_import_and_hybrid_scrub.tape"
+  },
+  {
+    "description": "hooked_shell_spans_and_otel_dag",
+    "expected": "valid",
+    "filename": "19_hooked_shell_spans_and_otel_dag.tape"
   }
 ]

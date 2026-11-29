@@ -48,4 +48,4 @@ for (const length of [1n << 32n, (1n << 64n) - 1n]) {
   const bad = Buffer.from(fixture); bad.writeBigUInt64BE(length, 8);
   assert.throws(() => decode(bad), /decompression bomb/); passed++;
 }
-console.log(`WASM bundle: ${passed} checks passed (12 valid vectors, 6 invalid vectors, split ANSI, map/path/hash, 64-bit headers)`);
+console.log(`WASM bundle: ${passed} checks passed (13 valid vectors, 6 invalid vectors, split ANSI, map/path/hash, 64-bit headers)`);

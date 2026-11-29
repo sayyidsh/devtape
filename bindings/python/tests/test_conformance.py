@@ -9,8 +9,8 @@ MANIFEST = json.loads((VECTORS / "manifest.json").read_text())
 
 
 def test_manifest_coverage():
-    assert len(MANIFEST) == 18
-    assert sum(v["expected"] == "valid" for v in MANIFEST) == 12
+    assert len(MANIFEST) == 19
+    assert sum(v["expected"] == "valid" for v in MANIFEST) == 13
 
 
 @pytest.mark.parametrize("vector", MANIFEST, ids=lambda v: v["filename"])
@@ -33,6 +33,18 @@ def test_conformance(vector):
             assert decoded["manifest"]["redaction"]["redacted_count"] == 3
             assert any(
                 ev["event"].get("extension_id") == "ext.otel.v1"
+                for ev in decoded["events"]
+            )
+        if vector["filename"] == "19_hooked_shell_spans_and_otel_dag.tape":
+            assert decoded["manifest"]["extensions"] == ["ext.git.v1", "ext.otel.v1"]
+            assert any(
+                ev["event"].get("kind") == "shell_command"
+                and ev.get("parent_span_id") == "sp_root_01"
+                for ev in decoded["events"]
+            )
+            assert any(
+                ev.get("span_id") == "sp_otel_child_01"
+                and ev.get("parent_span_id") == "sp_sh_cmd_01"
                 for ev in decoded["events"]
             )
     else:

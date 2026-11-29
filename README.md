@@ -1,13 +1,13 @@
 # DevTape & DTP v0.1
 
 [![CI](https://github.com/sayyidsh/devtape/actions/workflows/ci.yml/badge.svg)](https://github.com/sayyidsh/devtape/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/sayyidsh/devtape)](https://github.com/sayyidsh/devtape/releases/tag/v0.6.0)
+[![Release](https://img.shields.io/github/v/release/sayyidsh/devtape)](https://github.com/sayyidsh/devtape/releases/tag/v0.7.0)
 [![Live Viewer](https://img.shields.io/badge/Live_Viewer-GitHub_Pages-7dd9c8)](https://sayyidsh.github.io/devtape/)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-**DevTape** is the reference Rust implementation of the **DevTape Protocol (DTP v0.1)** — an open, local-first protocol for recording, scrubbing, rewinding, replaying, importing, and inspecting developer and AI-agent execution sessions in a single portable `.tape` archive (`spec/RFC-0001-dtp-v0.1.md` & `spec/dtp_v1.proto`).
+**DevTape** is the reference Rust implementation of the **DevTape Protocol (DTP v0.1)** — an open, local-first protocol for recording, scrubbing, signing, rewinding, replaying, importing, and inspecting developer and AI-agent execution sessions in a single portable `.tape` archive (`spec/RFC-0001-dtp-v0.1.md` & `spec/dtp_v1.proto`).
 
-- **Try the Zero-Install Timeline Viewer (with WASM `.tape` decoder):** **[https://sayyidsh.github.io/devtape/](https://sayyidsh.github.io/devtape/)** *(drag-and-drop any `.tape` file or click **"Load Sample Failing Tape"** to scrub through Timeline, HTTP, MCP, Git, and CI views immediately in your browser)*
+- **Try the Zero-Install Timeline Viewer (with WASM `.tape` decoder):** **[https://sayyidsh.github.io/devtape/](https://sayyidsh.github.io/devtape/)** *(drag-and-drop any `.tape` file or click **"Load Sample Failing Tape"** to scrub through Timeline, Spans, HTTP, MCP, Git, and CI views immediately in your browser)*
 
 ![DevTape Terminal Demo — Record, Scrub, Rewind, View](docs/demo.svg)
 
@@ -23,16 +23,19 @@ brew install sayyidsh/tap/devtape
 cargo install devtape-cli
 
 # Or download the prebuilt macOS Apple Silicon binary directly from GitHub Releases
-curl -fsSL https://github.com/sayyidsh/devtape/releases/download/v0.6.0/devtape-aarch64-apple-darwin.tar.gz | tar -xz && chmod +x devtape
+curl -fsSL https://github.com/sayyidsh/devtape/releases/download/v0.7.0/devtape-aarch64-apple-darwin.tar.gz | tar -xz && chmod +x devtape
 ```
 
 ## 3-Step Quickstart
 
 ```sh
-# 1. Record a command or AI-agent session (with automatic secret scrubbing, HTTP/MCP capture & Git shadow snapshot)
-devtape record --net --mcp --out session.tape -- cargo test
+# 1. Record a command or interactive shell (with secret scrubbing, HTTP/MCP capture, per-command spans & auto-snapshots)
+devtape record --net --mcp --shell-hooks --auto-snapshot --out session.tape -- cargo test
 
-# 2. Export a privacy-reviewed diff-only archive, standalone HTML report, or sanitized asciicast (.cast)
+# 2. Sign & verify provenance, or export to reviewed diff-only .tape, standalone HTML, or sanitized asciicast (.cast)
+devtape keygen --out ~/.devtape/signing.key
+devtape sign session.tape --key ~/.devtape/signing.key
+devtape verify session.tape --pub ~/.devtape/signing.key.pub --require-signature
 devtape export <SESSION_ID> --profile diff-only --review --out bug-report.tape
 devtape export <SESSION_ID> --profile full --format html --out bug-report.html
 devtape export <SESSION_ID> --profile full --format asciicast --out demo.cast
@@ -57,7 +60,7 @@ Wrap any CI test or build step in 4 lines of YAML to automatically record `ext.c
 
 ```yaml
 - name: Run tests with DevTape failure capture
-  uses: sayyidsh/devtape@v0.6.0
+  uses: sayyidsh/devtape@v0.7.0
   with:
     command: cargo test --workspace
 ```
@@ -89,12 +92,12 @@ Recording uses a dedicated PTY hot-path reader thread (`< 2 ms` passthrough budg
 - `devtape-scrub`: Streaming secret scrubbing with sliding-window overlap, `.devtape.toml` custom `[[redact]]` rules, and `<DTP:REDACTED:KIND:hash6>` placeholders.
 - `devtape-pty`: Cross-platform PTY capture, byte-bounded QoS backpressure, and live `RecordSink` streaming.
 - `devtape-git`: Non-destructive shadow snapshots, FastCDC CAS, byte-exact `pre-rewind` raw backups, `rewind`, and `undo-rewind`.
-- `devtape-core`: Single-writer SQLite WAL session store (with live mid-session streaming, `ps`/`tail`/live-MCP read-only queries, `replay` planner, `diff`, `search`, and `gc`) and privacy-profile exporter.
-- `devtape-mcp`: Read-only JSON-RPC 2.0 MCP server (for `.tape` archives and `--live` SQLite WAL stores) and `ext.mcp.v1` stdio proxy (`devtape mcp-proxy`).
+- `devtape-core`: Single-writer SQLite WAL session store (with live mid-session streaming, `ps`/`tail`/live-MCP read-only queries, `replay` planner, `diff`, `search`, `gc`, Ed25519 provenance signing/verification, shell-hook span collector, and `asciinema`/`OTLP`/`MCP` trace importers) and privacy-profile exporter.
+- `devtape-mcp`: Read-only JSON-RPC 2.0 MCP server (8 tools including `tape_get_spans` causal span DAG inspection for `.tape` archives and `--live` SQLite WAL stores) and `ext.mcp.v1` stdio proxy (`devtape mcp-proxy`).
 - `devtape-net`: Opt-in child-only loopback HTTP & HTTPS (`CONNECT` MITM) capture proxy (`--net`) with ephemeral `rcgen` session CA, dynamic per-host leaf certificates, `Transfer-Encoding: chunked` request body capture + split-chunk secret redaction, and 1 MiB body truncation.
-- `devtape-ui`: Loopback-only (`127.0.0.1`) read-only timeline server (Viewer v2 with Timeline, HTTP, MCP, Git, and CI tabs) and standalone offline HTML report generator.
+- `devtape-ui`: Loopback-only (`127.0.0.1`) read-only timeline server (Viewer v2 with Timeline, Spans, HTTP, MCP, Git, and CI tabs) and standalone offline HTML report generator.
 - `dtp-wasm`: Per-span/channel incremental ANSI replay sanitizer and `wasm32-unknown-unknown` `.tape` browser decoder.
-- `devtape-cli`: Reference `devtape` command-line interface (`~5.0 MiB` stripped release binary).
+- `devtape-cli`: Reference `devtape` command-line interface (`~5.1 MiB` stripped release binary).
 
 ## Full CLI Reference
 
@@ -102,8 +105,12 @@ Recording uses a dedicated PTY hot-path reader thread (`< 2 ms` passthrough budg
 devtape doctor
 devtape demo-tape --out sample.tape
 devtape inspect sample.tape
+devtape keygen --out ~/.devtape/ci.key
+devtape sign sample.tape --key ~/.devtape/ci.key
+devtape verify sample.tape --pub ~/.devtape/ci.key.pub --require-signature --json
+devtape shell-hook zsh
 devtape record --out session.tape --qos zero-stall --db sessions.db -- sh -c 'echo hello'
-devtape record --net --mcp --out agent.tape -- claude -p "fix failing test"
+devtape record --net --mcp --shell-hooks --auto-snapshot --out agent.tape -- claude -p "fix failing test"
 devtape mcp-proxy --name repo-tools -- npx -y @modelcontextprotocol/server-filesystem .
 devtape replay session.tape --speed 2.0 --headers
 devtape ps --db sessions.db --json

@@ -214,7 +214,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build wheel with maturin and verify 18-vector conformance
+      - name: Build wheel with maturin and verify 19-vector conformance
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install maturin pytest
