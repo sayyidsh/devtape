@@ -1272,6 +1272,23 @@ impl GitSnapshotEngine {
         snapshot(&repo, label, false)
     }
 
+    /// Captures a new shadow snapshot only if the working-tree `tree_blake3` differs from `last_tree_blake3`.
+    pub fn create_snapshot_if_changed(
+        repo_dir: &Path,
+        label: Option<&str>,
+        last_tree_blake3: Option<&str>,
+    ) -> Result<Option<ShadowSnapshot>, GitError> {
+        let repo = resolve(repo_dir)?;
+        let _lock = OperationLock::acquire(&repo)?;
+        if let Some(prev) = last_tree_blake3 {
+            let (_, current_blake3, _) = capture_ephemeral_tree(&repo)?;
+            if current_blake3 == prev {
+                return Ok(None);
+            }
+        }
+        snapshot(&repo, label, false).map(Some)
+    }
+
     pub fn list_snapshots(repo_dir: &Path) -> Result<SnapshotListReport, GitError> {
         let repo = resolve(repo_dir)?;
         let st = state(&repo)?;

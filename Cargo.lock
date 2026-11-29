@@ -243,11 +243,14 @@ dependencies = [
 name = "devtape-core"
 version = "0.6.0"
 dependencies = [
+ "base64",
  "blake3",
  "devtape-scrub",
  "dtp-codec",
  "dtp-wasm",
+ "pem",
  "regex",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

@@ -11,11 +11,14 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+base64 = "0.22"
 blake3.workspace = true
 devtape-scrub = { version = "0.6.0", path = "../devtape-scrub" }
 dtp-codec = { version = "0.6.0", path = "../dtp-codec" }
 dtp-wasm = { version = "0.6.0", path = "../dtp-wasm" }
+pem = "3"
 regex.workspace = true
+ring = "0.17"
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true

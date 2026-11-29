@@ -2,6 +2,8 @@
 //! Single-writer SQLite WAL session store and privacy-profile exporter.
 mod analysis;
 mod interop;
+mod provenance;
+mod shell_hooks;
 pub use analysis::{
     build_replay_plan, diff_archives, search_archive, EventCountDelta, GitDiffSummary,
     HttpExchangeDiff, ReplayChannelFilter, ReplayOptions, ReplayPayload, ReplayStep, SearchMatch,
@@ -12,8 +14,16 @@ use dtp_codec::{
     CoreEvent, EventEnvelope, ExportProfile, StreamChannel, TapeArchive, TapeManifest,
 };
 pub use interop::{import_to_archive, render_asciicast_v2, ImportFormat, ImportReport};
+pub use provenance::{
+    canonical_signing_message, generate_ed25519_keypair_files, key_id_from_public_bytes,
+    sign_archive, verify_archive_provenance, GeneratedKeypairInfo, SignatureEntry,
+    TapeSignatureBundle, VerifyReport, SIGNATURE_ALGORITHM_ED25519, SIGNATURE_BUNDLE_FORMAT,
+};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
+pub use shell_hooks::{
+    collect_shell_hook_events, render_shell_hook, CollectedShellHooks, ShellKind, ShellSpanEvent,
+};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -39,6 +49,8 @@ pub enum CoreError {
     ScrubConfig(#[from] devtape_scrub::ScrubConfigError),
     #[error("import error: {0}")]
     Import(String),
+    #[error("provenance error: {0}")]
+    Provenance(String),
     #[error("session not found: {0}")]
     NotFound(String),
 }

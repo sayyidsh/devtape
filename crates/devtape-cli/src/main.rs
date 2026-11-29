@@ -110,12 +110,72 @@ enum Commands {
         /// Capture child MCP stdio proxy exchanges (ext.mcp.v1) via DTP_MCP_TRACE_DIR.
         #[arg(long)]
         mcp: bool,
+        /// Capture per-command shell SpanStart/SpanEnd events via DTP_SHELL_EVENTS_DIR (used with `devtape shell-hook`).
+        #[arg(long)]
+        shell_hooks: bool,
+        /// Capture deduplicated incremental Git shadow snapshots automatically whenever the working tree changes.
+        #[arg(long)]
+        auto_snapshot: bool,
         /// Optional .devtape.toml custom redaction config file (auto-discovered if omitted).
         #[arg(long)]
         config: Option<PathBuf>,
         /// Command and arguments to execute inside the PTY (defaults to $SHELL).
         #[arg(trailing_var_arg = true)]
         cmd: Vec<String>,
+    },
+    /// Print shell integration hook script for zsh, bash, fish, or pwsh.
+    ShellHook {
+        /// Target shell: zsh, bash, fish, or pwsh.
+        shell: String,
+    },
+    /// Generate an Ed25519 keypair for cryptographic .tape provenance signing.
+    Keygen {
+        /// Output path for the private key PEM (`0600` on Unix).
+        #[arg(long, default_value = "devtape-signing.key")]
+        out_key: PathBuf,
+        /// Output path for the public key PEM.
+        #[arg(long, default_value = "devtape-signing.pub")]
+        out_pub: PathBuf,
+        /// Overwrite existing key files if present.
+        #[arg(long)]
+        force: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sign a verified .tape archive with an Ed25519 private key PEM (supports multi-signer .tape.sig bundles).
+    Sign {
+        /// Path to the .tape archive to sign.
+        tape: PathBuf,
+        /// Path to the Ed25519 private key PEM.
+        #[arg(long)]
+        key: PathBuf,
+        /// Optional human or CI signer label stored in the signature entry.
+        #[arg(long)]
+        label: Option<String>,
+        /// Output detached signature bundle path (defaults to `<tape>.sig`).
+        #[arg(long)]
+        sig: Option<PathBuf>,
+        /// Emit machine-readable JSON signature bundle.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify a .tape archive's Blake3 integrity and optional Ed25519 provenance signature bundle.
+    Verify {
+        /// Path to the .tape archive to verify.
+        tape: PathBuf,
+        /// Optional detached signature bundle path (auto-detected at `<tape>.sig` if omitted).
+        #[arg(long)]
+        sig: Option<PathBuf>,
+        /// Optional trusted Ed25519 public key PEM that must match at least one verified signature.
+        #[arg(long = "pub")]
+        pub_key: Option<PathBuf>,
+        /// Fail verification if no detached signature bundle is present.
+        #[arg(long)]
+        require_signature: bool,
+        /// Emit machine-readable JSON verification report.
+        #[arg(long)]
+        json: bool,
     },
     /// List active and stale recordings.
     Ps {
@@ -743,9 +803,20 @@ fn load_mcp_trace_dir(
     Ok(records)
 }
 
+struct TimedMergeItem {
+    hlc: HlcTimestamp,
+    span_id: Option<String>,
+    parent_span_id: Option<String>,
+    event: CoreEvent,
+}
+
+fn default_sig_path(tape_path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.sig", tape_path.display()))
+}
+
 fn merge_timed_events(
     archive: &mut TapeArchive,
-    timed: Vec<(HlcTimestamp, CoreEvent)>,
+    timed: Vec<TimedMergeItem>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if timed.is_empty() {
         return Ok(());
@@ -753,15 +824,17 @@ fn merge_timed_events(
     let mut events = std::mem::take(&mut archive.events);
     let mut end = events.pop().ok_or("missing session end")?;
     let root = events.first().ok_or("missing session start")?;
-    let span_id = root.span_id.clone();
-    let parent_span_id = root.parent_span_id.clone();
-    for (hlc, event) in timed {
+    let default_span_id = root.span_id.clone();
+    let default_parent_span_id = root.parent_span_id.clone();
+    for item in timed {
         events.push(EventEnvelope {
             seq: 0,
-            hlc,
-            span_id: span_id.clone(),
-            parent_span_id: parent_span_id.clone(),
-            event,
+            hlc: item.hlc,
+            span_id: item.span_id.unwrap_or_else(|| default_span_id.clone()),
+            parent_span_id: item
+                .parent_span_id
+                .or_else(|| default_parent_span_id.clone()),
+            event: item.event,
         });
     }
     if events.len() > 2 {
@@ -1007,6 +1080,101 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             let code = run_mcp_proxy(name, trace_out, config, cmd)?;
             status = std::process::ExitCode::from(u8::try_from(code).unwrap_or(1));
         }
+        Commands::ShellHook { shell } => {
+            let kind = devtape_core::ShellKind::parse(&shell)?;
+            print!("{}", devtape_core::render_shell_hook(kind));
+        }
+        Commands::Keygen {
+            out_key,
+            out_pub,
+            force,
+            json,
+        } => {
+            let info = devtape_core::generate_ed25519_keypair_files(&out_key, &out_pub, force)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            } else {
+                println!(
+                    "Generated {} keypair {} (private={}, public={})",
+                    info.algorithm, info.key_id, info.private_key_path, info.public_key_path
+                );
+            }
+        }
+        Commands::Sign {
+            tape,
+            key,
+            label,
+            sig,
+            json,
+        } => {
+            let archive = TapeArchive::decode(&fs::read(&tape)?)?;
+            let key_pem = fs::read_to_string(&key)?;
+            let sig_path = sig.unwrap_or_else(|| default_sig_path(&tape));
+            let existing = if sig_path.is_file() {
+                serde_json::from_slice::<devtape_core::TapeSignatureBundle>(&fs::read(&sig_path)?)
+                    .ok()
+            } else {
+                None
+            };
+            let bundle = devtape_core::sign_archive(&archive, &key_pem, label, existing.as_ref())?;
+            if let Some(parent) = sig_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&sig_path, serde_json::to_vec_pretty(&bundle)?)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&bundle)?);
+            } else {
+                println!(
+                    "Signed {} -> {} (signers={}, integrity_blake3={})",
+                    tape.display(),
+                    sig_path.display(),
+                    bundle.signatures.len(),
+                    bundle.integrity_blake3
+                );
+            }
+        }
+        Commands::Verify {
+            tape,
+            sig,
+            pub_key,
+            require_signature,
+            json,
+        } => {
+            let archive = TapeArchive::decode(&fs::read(&tape)?)?;
+            let bundle = if let Some(explicit_sig) = sig {
+                let raw = fs::read(&explicit_sig)?;
+                Some(serde_json::from_slice::<devtape_core::TapeSignatureBundle>(
+                    &raw,
+                )?)
+            } else {
+                let auto_sig = default_sig_path(&tape);
+                if auto_sig.is_file() {
+                    Some(serde_json::from_slice::<devtape_core::TapeSignatureBundle>(
+                        &fs::read(&auto_sig)?,
+                    )?)
+                } else {
+                    None
+                }
+            };
+            let trusted_pem = pub_key.as_deref().map(fs::read_to_string).transpose()?;
+            let report = devtape_core::verify_archive_provenance(
+                &archive,
+                bundle.as_ref(),
+                trusted_pem.as_deref(),
+                require_signature,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Verified {} (session={}, integrity=ok, signature_verified={}, signers={})",
+                    tape.display(),
+                    report.session_id,
+                    report.signature_verified,
+                    report.signer_key_ids.len()
+                );
+            }
+        }
         Commands::Record {
             out,
             db,
@@ -1014,6 +1182,8 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             max_buffer_bytes,
             net,
             mcp,
+            shell_hooks,
+            auto_snapshot,
             config,
             cmd,
         } => {
@@ -1030,6 +1200,11 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             } else {
                 None
             };
+            let shell_events_dir = if shell_hooks {
+                Some(ScopedTempDir::new("devtape-shell-events")?)
+            } else {
+                None
+            };
             let mut extra_env = proxy
                 .as_ref()
                 .map(|p| p.child_env_vars())
@@ -1040,6 +1215,68 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                     dir.path().to_string_lossy().into_owned(),
                 ));
             }
+            if let Some(ref dir) = shell_events_dir {
+                extra_env.push((
+                    "DTP_SHELL_EVENTS_DIR".into(),
+                    dir.path().to_string_lossy().into_owned(),
+                ));
+            }
+
+            let cwd = std::env::current_dir()?;
+            let is_repo = Command::new("git")
+                .arg("-C")
+                .arg(&cwd)
+                .args(["rev-parse", "--show-toplevel"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+
+            let auto_snap_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let auto_snap_task = if auto_snapshot && is_repo {
+                let repo_cwd = cwd.clone();
+                let stop_flag = Arc::clone(&auto_snap_stop);
+                let baseline =
+                    devtape_git::GitSnapshotEngine::create_snapshot(&repo_cwd, Some("pre-record"))
+                        .ok();
+                Some(tokio::spawn(async move {
+                    let mut collected: Vec<(HlcTimestamp, devtape_git::ShadowSnapshot)> =
+                        Vec::new();
+                    let mut last_blake3: Option<String> =
+                        baseline.as_ref().map(|b| b.tree_blake3.clone());
+                    if let Some(base) = baseline {
+                        collected.push((HlcTimestamp::now(5), base));
+                    }
+                    let mut clock = HlcTimestamp::now(5);
+                    while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                        if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
+                        let dir_clone = repo_cwd.clone();
+                        let prev = last_blake3.clone();
+                        if let Ok(Ok(Some(snap))) = tokio::task::spawn_blocking(move || {
+                            devtape_git::GitSnapshotEngine::create_snapshot_if_changed(
+                                &dir_clone,
+                                Some("auto-checkpoint"),
+                                prev.as_deref(),
+                            )
+                        })
+                        .await
+                        {
+                            last_blake3 = Some(snap.tree_blake3.clone());
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0);
+                            collected.push((clock.tick(now_ms), snap));
+                        }
+                    }
+                    (collected, last_blake3)
+                }))
+            } else {
+                None
+            };
+
             let rec_config = RecordConfig {
                 sink: Some(Arc::new(StoreSink(store.clone()))),
                 extra_env,
@@ -1052,7 +1289,9 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                 ..RecordConfig::default()
             };
             let mut outcome = PtyRecorder::record(rec_config).await?;
-            let mut timed_extensions: Vec<(HlcTimestamp, CoreEvent)> = Vec::new();
+            auto_snap_stop.store(true, std::sync::atomic::Ordering::Release);
+
+            let mut timed_extensions: Vec<TimedMergeItem> = Vec::new();
             if let Some(proxy) = proxy {
                 let captured = proxy.shutdown().await?;
                 let mut custom_scrubber = Scrubber::with_config(&scrub_config)?;
@@ -1062,7 +1301,12 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                             scrub_json_with(payload, &mut custom_scrubber);
                         }
                     }
-                    timed_extensions.push((capture.hlc, capture.event));
+                    timed_extensions.push(TimedMergeItem {
+                        hlc: capture.hlc,
+                        span_id: None,
+                        parent_span_id: None,
+                        event: capture.event,
+                    });
                 }
                 outcome
                     .archive
@@ -1084,7 +1328,12 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                                 scrub_json_with(payload, &mut custom_scrubber);
                             }
                         }
-                        timed_extensions.push((rec.hlc, rec.event));
+                        timed_extensions.push(TimedMergeItem {
+                            hlc: rec.hlc,
+                            span_id: None,
+                            parent_span_id: None,
+                            event: rec.event,
+                        });
                     }
                     outcome
                         .archive
@@ -1095,17 +1344,86 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                         mcp_redacted + custom_scrubber.redacted_count();
                 }
             }
+            if let Some(dir) = shell_events_dir {
+                let root_span_id = outcome
+                    .archive
+                    .events
+                    .first()
+                    .map(|e| e.span_id.clone())
+                    .unwrap_or_else(|| "root".into());
+                let collected = devtape_core::collect_shell_hook_events(
+                    dir.path(),
+                    &root_span_id,
+                    &scrub_config,
+                )?;
+                if !collected.events.is_empty() {
+                    for ev in collected.events {
+                        timed_extensions.push(TimedMergeItem {
+                            hlc: ev.hlc,
+                            span_id: Some(ev.span_id),
+                            parent_span_id: ev.parent_span_id,
+                            event: ev.event,
+                        });
+                    }
+                    outcome.archive.manifest.redaction.redacted_count += collected.redacted_count;
+                }
+            }
+
+            let mut git_extension_added = false;
+            if let Some(task) = auto_snap_task {
+                if let Ok((mut snaps, last_blake3)) = task.await {
+                    if let Ok(Some(final_snap)) =
+                        devtape_git::GitSnapshotEngine::create_snapshot_if_changed(
+                            &cwd,
+                            Some("record"),
+                            last_blake3.as_deref(),
+                        )
+                    {
+                        let final_hlc = outcome
+                            .archive
+                            .events
+                            .last()
+                            .map(|e| e.hlc)
+                            .unwrap_or_else(|| HlcTimestamp::now(5));
+                        snaps.push((final_hlc, final_snap));
+                    }
+                    if !snaps.is_empty() {
+                        let mut path_scrubber = Scrubber::with_config(&scrub_config)?;
+                        for (mut snap_hlc, mut snapshot) in snaps {
+                            snapshot.changed_files = snapshot
+                                .changed_files
+                                .into_iter()
+                                .map(|p| path_scrubber.scrub_str(&p))
+                                .collect();
+                            let wall = snap_hlc.physical_ms;
+                            timed_extensions.push(TimedMergeItem {
+                                hlc: snap_hlc,
+                                span_id: None,
+                                parent_span_id: None,
+                                event: snapshot.to_state_snapshot_event(),
+                            });
+                            timed_extensions.push(TimedMergeItem {
+                                hlc: snap_hlc.tick(wall),
+                                span_id: None,
+                                parent_span_id: None,
+                                event: snapshot.to_extension_event(),
+                            });
+                        }
+                        outcome.archive.manifest.redaction.redacted_count +=
+                            path_scrubber.redacted_count();
+                        outcome
+                            .archive
+                            .manifest
+                            .extensions
+                            .push("ext.git.v1".into());
+                        git_extension_added = true;
+                    }
+                }
+            }
+
             merge_timed_events(&mut outcome.archive, timed_extensions)?;
 
-            let cwd = std::env::current_dir()?;
-            let is_repo = Command::new("git")
-                .arg("-C")
-                .arg(&cwd)
-                .args(["rev-parse", "--show-toplevel"])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            if is_repo {
+            if is_repo && !git_extension_added {
                 match devtape_git::GitSnapshotEngine::create_snapshot(&cwd, Some("record")) {
                     Ok(mut snapshot) => {
                         let mut path_scrubber = Scrubber::with_config(&scrub_config)?;
