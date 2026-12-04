@@ -94,6 +94,30 @@ pattern = '\bCORP_[0-9A-Z]{16}\b'
 
 ---
 
+## Use as an MCP server
+
+`devtape mcp` serves a recorded session to any MCP client over stdio, read-only, so an agent can inspect what happened in a `.tape` (events, spans, HTTP and MCP exchanges) without re-running anything.
+
+```sh
+devtape mcp --tape session.tape          # serve one archive
+devtape mcp --live --db sessions.db      # serve sessions still being recorded
+```
+
+Example client configuration (the `mcpServers` format used by Claude Code, Claude Desktop, and other MCP clients):
+
+```json
+{
+  "mcpServers": {
+    "devtape": {
+      "command": "devtape",
+      "args": ["mcp", "--tape", "/absolute/path/to/session.tape"]
+    }
+  }
+}
+```
+
+mcp-name: io.github.sayyidsh/devtape
+
 ## Architecture Overview
 
 Recording uses a dedicated PTY hot-path reader thread (`< 2 ms` passthrough budget) with a `16 MiB` byte-bounded backpressure queue (`QoS-0 ZeroStall` emits normative `DropMarker` events under flood bursts) and streaming 128-byte sliding-window secret redaction (`OverlapScrubber`). Archives carry HLC-ordered causal events, a `RedactionAttestation` manifest, and a canonical Blake3 integrity hash. Events stream live into SQLite (`PRAGMA journal_mode=WAL`) during active sessions via `RecordSink` and the Single-Writer WAL actor (queryable mid-session via `devtape ps`, `devtape tail --follow`, and `devtape mcp --live`), and sessions can be replayed read-only in the terminal (`devtape replay`), compared (`devtape diff`), searched (`devtape search`), garbage-collected safely while protecting active recordings (`devtape gc`), exported by privacy profile (`full`, `diff-only`, `trace-only`) to `.tape` or self-contained `.html` reports (`--format html`), or viewed locally. Git shadow snapshots use an isolated temporary `GIT_INDEX_FILE` + FastCDC content-addressed storage, and `devtape rewind` creates a byte-exact `pre-rewind` safety backup before modifying the working tree.
