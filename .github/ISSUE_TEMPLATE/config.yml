@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Question or idea
+    url: https://github.com/sayyidsh/devtape/discussions
+    about: Ask how to use DevTape or float an idea before opening an issue.
+  - name: Security vulnerability
+    url: https://github.com/sayyidsh/devtape/security/policy
+    about: Please report security issues privately as described in SECURITY.md.
