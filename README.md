@@ -1,9 +1,21 @@
-# DevTape & DTP v0.1
+# DevTape
 
 [![CI](https://github.com/sayyidsh/devtape/actions/workflows/ci.yml/badge.svg)](https://github.com/sayyidsh/devtape/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/sayyidsh/devtape)](https://github.com/sayyidsh/devtape/releases/tag/v0.7.0)
 [![Live Viewer](https://img.shields.io/badge/Live_Viewer-GitHub_Pages-7dd9c8)](https://sayyidsh.github.io/devtape/)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
+**Record what your AI coding agent or CI job actually did — terminal output, HTTP and MCP traffic, and git changes — into one secret-scrubbed `.tape` file you can sign, replay, diff, and share.**
+
+```sh
+cargo install devtape-cli
+devtape record --out session.tape -- cargo test   # or any command, shell, or agent CLI
+devtape view session.tape
+```
+
+Known secret patterns are redacted while recording (add `--net --mcp` to capture HTTP and MCP traffic), and `devtape export --review` shows what was removed before you attach a `.tape` to a bug report. Anyone can open it in the [browser viewer](https://sayyidsh.github.io/devtape/) without installing anything.
+
+> **Versions:** the CLI is at v0.7.0; the on-disk format it implements is DevTape Protocol **DTP v0.1**. The two are versioned separately.
 
 **DevTape** is the reference Rust implementation of the **DevTape Protocol (DTP v0.1)** — an open, local-first protocol for recording, scrubbing, signing, rewinding, replaying, importing, and inspecting developer and AI-agent execution sessions in a single portable `.tape` archive (`spec/RFC-0001-dtp-v0.1.md` & `spec/dtp_v1.proto`).
 
