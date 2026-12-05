@@ -3,6 +3,7 @@
 [![CI](https://github.com/sayyidsh/devtape/actions/workflows/ci.yml/badge.svg)](https://github.com/sayyidsh/devtape/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/sayyidsh/devtape)](https://github.com/sayyidsh/devtape/releases/tag/v0.7.1)
 [![Live Viewer](https://img.shields.io/badge/Live_Viewer-GitHub_Pages-7dd9c8)](https://sayyidsh.github.io/devtape/)
+[![Glama MCP](https://glama.ai/mcp/servers/sayyidsh/devtape/badges/score.svg)](https://glama.ai/mcp/servers/sayyidsh/devtape)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 **Record what your AI coding agent or CI job actually did — terminal output, HTTP and MCP traffic, and git changes — into one secret-scrubbed `.tape` file you can sign, replay, diff, and share.**
@@ -117,6 +118,8 @@ Example client configuration (the `mcpServers` format used by Claude Code, Claud
 ```
 
 mcp-name: io.github.sayyidsh/devtape
+
+You can also browse DevTape's MCP tool definitions, check its quality score on the [Glama MCP directory](https://glama.ai/mcp/servers/sayyidsh/devtape), or test the server online with [MCP Inspector](https://glama.ai/mcp/inspector).
 
 ## Architecture Overview
 
