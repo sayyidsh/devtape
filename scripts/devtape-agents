@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+set -eo pipefail
+
+script=${BASH_SOURCE[0]}
+if [[ -L "$script" ]]; then
+    script=$(readlink "$script")
+fi
+script_dir=$(cd -- "$(dirname -- "$script")" && pwd -P)
+if [[ ${script_dir##*/} == agent-sessions ]]; then
+    repo=
+    state="$script_dir"
+    entry="$state/devtape-agents"
+    pipe_helper="$state/devtape-agent-pipes.py"
+else
+    repo=$(cd -- "$script_dir/.." && pwd -P)
+    state="$repo/.devtape/agent-sessions"
+    entry="$repo/scripts/devtape-agents"
+    pipe_helper="$repo/scripts/devtape-agent-pipes.py"
+fi
+
+use_state() {
+    state=$1
+    bin="$state/bin"
+    devtape="$bin/devtape"
+}
+
+use_state "$state"
+
+print_env() {
+    printf "export PATH=%q:\"\$PATH\"\n" "$bin"
+}
+
+load_db() {
+    if [[ ! -r "$state/db-path" ]]; then
+        printf 'DevTape: run %s setup first\n' "$entry" >&2
+        return 1
+    fi
+    IFS= read -r db < "$state/db-path"
+}
+
+find_original() {
+    local dir candidate
+    local -a path_entries
+    IFS=: read -r -a path_entries <<< "$PATH"
+    for dir in "${path_entries[@]}"; do
+        candidate="${dir:-.}/$1"
+        if [[ -f "$candidate" && -x "$candidate" && ! "$candidate" -ef "$bin/$1" ]]; then
+            if [[ -L "$candidate" && $(readlink "$candidate") == */devtape-agents ]]; then
+                continue
+            fi
+            printf '%s/%s\n' "$(cd -- "${dir:-.}" && pwd -P)" "$1"
+            return
+        fi
+    done
+    printf 'DevTape: %s is not on PATH\n' "$1" >&2
+    return 127
+}
+
+invoke() {
+    local cli=$1 original first arg
+    shift
+    original=$(find_original "$cli")
+    first=${1:-}
+
+    case "$cli:$first" in
+        *:--help|*:-h|*:--version|*:help|*:login|*:logout|*:mcp|*:plugin|*:plugins|\
+        codex:app|codex:app-server|codex:agents|codex:cloud|codex:completion|codex:doctor|\
+        codex:update|codex:features|codex:remote-control|codex:exec-server|codex:sandbox|\
+        codex:debug|codex:apply|codex:queue|codex:archive|codex:delete|codex:unarchive|\
+        claude:auth|claude:setup-token|claude:update|claude:install|claude:doctor|\
+        agy:acp|agy:install|agy:update|agy:changelog|agy:models|agy:agent|agy:agents|\
+        agy:conversations|agy:completion|agy:remote-control|agy:mic-serve)
+            exec "$original" "$@" ;;
+    esac
+
+    if [[ ${DEVTAPE_RECORD:-auto} == off ]]; then
+        exec "$original" "$@"
+    fi
+    load_db
+
+    local -a mcp_args=()
+    case "$cli" in
+        claude)
+            mcp_args=(--mcp-config "$state/mcp.json")
+            for arg in "$@"; do
+                case "$arg" in
+                    --|--strict-mcp-config|--mcp-config|--mcp-config=*) mcp_args=(); break ;;
+                esac
+            done ;;
+        codex)
+            mcp_args=(-c "mcp_servers.devtape.command=\"$devtape\""
+                      -c "mcp_servers.devtape.args=[\"mcp\",\"--live\",\"--db\",\"$db\"]"
+                      -c 'mcp_servers.devtape.default_tools_approval_mode="writes"') ;;
+    esac
+
+    record "$cli" "$original" ${mcp_args[@]+"${mcp_args[@]}"} "$@"
+}
+
+record() {
+    local label=$1 tape_dir
+    shift
+    load_db
+    umask 077
+    tape_dir=$(mktemp -d "$state/tapes/$label.XXXXXXXX")
+    if [[ ! -t 0 || ! -t 1 || ! -t 2 ]]; then
+        exec python3 "$pipe_helper" "$devtape" "$db" \
+            "$tape_dir/session.tape" "$label" "$@"
+    fi
+    exec "$devtape" record --db "$db" --out "$tape_dir/session.tape" -- "$@"
+}
+
+setup() {
+    local release="${repo:+$repo/target/release/devtape}" cli staged db_dir
+    umask 077
+    if [[ ${1:-} == --user ]]; then
+        # Python and the agent CLIs need a usable working directory during setup.
+        # The invoking terminal may be on a volume that no longer allows access.
+        cd -- "$HOME"
+        use_state "${XDG_STATE_HOME:-$HOME/.local/state}/devtape/agent-sessions"
+        db="$state/sessions.db"
+    fi
+    mkdir -p -- "$bin" "$state/tapes"
+    if [[ ${1:-} == --user ]]; then
+        if [[ ! "$entry" -ef "$state/devtape-agents" ]]; then
+            install -m 700 "$entry" "$state/devtape-agents"
+            install -m 600 "$pipe_helper" "$state/devtape-agent-pipes.py"
+        fi
+        entry="$state/devtape-agents"
+        pipe_helper="$state/devtape-agent-pipes.py"
+    elif [[ -r "$state/db-path" ]]; then
+        load_db
+    else
+        db_dir=$(mktemp -d "${TMPDIR:-/tmp}/devtape-agents.XXXXXXXX")
+        db="$db_dir/sessions.db"
+    fi
+    if [[ -n "$release" ]]; then
+        staged=$(mktemp "$bin/.devtape.XXXXXXXX")
+        install -m 700 "$release" "$staged"
+        mv -f -- "$staged" "$devtape"
+    fi
+    for cli in claude codex agy truflow; do
+        ln -sfn -- "$entry" "$bin/$cli"
+    done
+    printf '%s\n' "$db" > "$state/db-path"
+    python3 - "$devtape" "$db" "$state/mcp.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+command, db, path = sys.argv[1:]
+config = {"mcpServers": {"devtape": {"command": command, "args": ["mcp", "--live", "--db", db]}}}
+Path(path).write_text(json.dumps(config, indent=2) + "\n")
+PY
+    "$devtape" sessions --db "$db" >/dev/null
+    "$devtape" --version
+    print_env
+}
+
+register() {
+    local failed=0
+    load_db
+    "$(find_original claude)" mcp add --scope user --transport stdio devtape -- \
+        "$devtape" mcp --live --db "$db" || failed=1
+    "$(find_original codex)" mcp add devtape -- \
+        "$devtape" mcp --live --db "$db" || failed=1
+    "$(find_original agy)" mcp add devtape -- \
+        "$devtape" mcp --live --db "$db" || failed=1
+    return "$failed"
+}
+
+enable_user() {
+    local bash_login
+    local failed=0
+    setup --user
+    register || failed=1
+    for bash_login in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+        if [[ -f "$bash_login" ]]; then break; fi
+    done
+    python3 - "$(print_env)" "${ZDOTDIR:-$HOME}/.zshrc" "$HOME/.bashrc" "$bash_login" <<'PY'
+import sys
+from pathlib import Path
+
+line, *paths = sys.argv[1:]
+marker = "# DevTape agent recording"
+for name in paths:
+    path = Path(name)
+    text = path.read_text() if path.exists() else ""
+    old_lines = text.splitlines(keepends=True)
+    for idx in range(len(old_lines) - 1):
+        if old_lines[idx].strip() == marker and old_lines[idx + 1].startswith("export PATH="):
+            old_lines[idx + 1] = line + "\n"
+            updated = "".join(old_lines)
+            if updated != text:
+                path.write_text(updated)
+            break
+    else:
+        with path.open("a") as output:
+            output.write(f"\n{marker}\n{line}\n")
+PY
+    return "$failed"
+}
+
+case "${0##*/}" in
+    claude|codex|agy|truflow) invoke "${0##*/}" "$@" ;;
+    *)
+        case "${1:-}" in
+            setup) setup "${2:-}" ;;
+            register) register ;;
+            enable-user) enable_user ;;
+            env) print_env ;;
+            run)
+                shift
+                if [[ ${1:-} == -- ]]; then shift; fi
+                if [[ $# == 0 ]]; then printf 'Usage: %s run -- COMMAND [ARGS...]\n' "$0" >&2; exit 2; fi
+                record truflow-task "$@" ;;
+            *) printf 'Usage: %s {setup [--user]|register|enable-user|env|run}\n' "$0" >&2; exit 2 ;;
+        esac ;;
+esac

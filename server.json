@@ -1,0 +1,33 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.sayyidsh/devtape",
+  "title": "DevTape",
+  "description": "Read-only MCP tools to inspect scrubbed terminal, HTTP, MCP, Git, and span DAG session tapes.",
+  "version": "0.7.1",
+  "websiteUrl": "https://sayyidsh.github.io/devtape/",
+  "repository": {
+    "url": "https://github.com/sayyidsh/devtape",
+    "source": "github",
+    "id": "1470184174"
+  },
+  "packages": [
+    {
+      "registryType": "cargo",
+      "identifier": "devtape-cli",
+      "version": "0.7.1",
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        },
+        {
+          "type": "named",
+          "name": "--live"
+        }
+      ],
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

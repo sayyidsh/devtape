@@ -8,7 +8,8 @@ DevTape is designed to capture and share developer and AI-agent execution sessio
 
 | Version | Protocol Spec | Supported |
 | ------- | ------------- | --------- |
-| `0.1.x` | DTP v0.1 (`DTAP01`) | Yes |
+| `0.7.x` | DTP v0.1 (`DTAP01`) | Yes |
+| `< 0.7.0` | DTP v0.1 (`DTAP01`) | No |
 
 ---
 

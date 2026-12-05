@@ -12,10 +12,12 @@ use std::process::Command;
 fn import_asciicast_v2_and_v3_scrubs_split_secrets_and_roundtrips_cast_export() {
     let dir = tempfile::tempdir().unwrap();
 
-    // 1. Asciicast v2 with a secret split across two adjacent "o" frames!
+    // 1. Asciicast v2 with secrets split across stdout and stderr frames.
     let cast_v2 = concat!(
         "{\"version\":2,\"width\":100,\"height\":30,\"timestamp\":1764000000,\"command\":\"cargo test\",\"env\":{\"SHELL\":\"/bin/zsh\"}}\n",
         "[0.10, \"o\", \"Deploying with key=sk-proj-123456\"]\n",
+        "[0.15, \"e\", \"Request failed: sk-proj-654321\"]\n",
+        "[0.20, \"e\", \"0987zyxwvutsrqponml\\n\"]\n",
         "[0.25, \"o\", \"7890abcdefghijklmno\\r\\n\"]\n",
         "[0.40, \"i\", \"y\\n\"]\n",
         "[0.55, \"m\", \"checkpoint-1\"]\n"
@@ -42,11 +44,17 @@ fn import_asciicast_v2_and_v3_scrubs_split_secrets_and_roundtrips_cast_export() 
     );
     let rep_v2: Value = serde_json::from_slice(&imp_v2.stdout).unwrap();
     assert_eq!(rep_v2["source_format"], "asciicast-v2");
-    assert_eq!(rep_v2["redacted_count"], 1);
+    assert_eq!(rep_v2["redacted_count"], 2);
 
     let decoded_v2 = TapeArchive::decode(&fs::read(&out_v2_tape).unwrap()).unwrap();
     let v2_json = serde_json::to_string(&decoded_v2).unwrap();
     assert!(!v2_json.contains("sk-proj-123456"));
+    assert!(!v2_json.contains("sk-proj-654321"));
+    assert!(decoded_v2.events.iter().any(|entry| matches!(
+        &entry.event,
+        CoreEvent::StreamChunk { channel: StreamChannel::Stderr, data }
+        if data.contains("<DTP:REDACTED:API_KEY:")
+    )));
     assert!(v2_json.contains("<DTP:REDACTED:API_KEY:"));
     assert!(v2_json.contains("checkpoint-1"));
 

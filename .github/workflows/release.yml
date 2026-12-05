@@ -321,3 +321,61 @@ jobs:
             git commit -m "feat(devtape): update devtape formula to ${GITHUB_REF_NAME}"
             git push origin main
           fi
+
+  publish-mcp-registry:
+    name: Publish to Official MCP Registry
+    needs: [publish-crates]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          arch="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+          archive="mcp-publisher_${os}_${arch}.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+      - name: Align server.json version with release tag
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          jq --arg v "$VERSION" '.version = $v | .packages[0].version = $v' server.json > server.tmp
+          mv server.tmp server.json
+      - name: Authenticate and publish to MCP Registry
+        run: |
+          set -euo pipefail
+          ./mcp-publisher login github-oidc
+          for attempt in 1 2 3 4 5 6; do
+            if output=$(./mcp-publisher publish 2>&1); then
+              printf '%s\n' "$output"
+              exit 0
+            fi
+            if printf '%s\n' "$output" | grep -qiE 'already (exists|published)|duplicate version'; then
+              printf '%s\n' "$output"
+              echo "Version already published on MCP Registry; continuing."
+              exit 0
+            fi
+            printf 'Attempt %s/6 failed (crates.io README CDN may still be propagating):\n%s\n' "$attempt" "$output" >&2
+            if [ "$attempt" -lt 6 ]; then
+              sleep 20
+            fi
+          done
+          exit 1

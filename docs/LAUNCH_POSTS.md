@@ -259,3 +259,83 @@ Thread: https://x.com/sayyid_sh/status/2125227587144159273
 > • Ed25519 provenance signing: `devtape keygen`, `sign` (multi-signer `.tape.sig`) & `verify --pub`
 > • `devtape shell-hook` (`zsh`/`bash`/`fish`/`pwsh`) + `record --shell-hooks --auto-snapshot` per-command spans & checkpoints
 > • `tape_get_spans` causal DAG MCP tool + Viewer v2 `Spans` & `OTel` views: https://sayyidsh.github.io/devtape/
+
+---
+
+## 10. Current Launch Drafts (`v0.7.1` — Show HN, `r/rust` & 3-Post X Thread)
+
+> Edit these into your own voice before posting. `r/rust` is also where *This Week in Rust* editors pick up project announcements.
+
+### A. 3-Post X Thread (`v0.7.1`)
+
+**Post 1/3**
+```text
+When an AI coding agent or CI run breaks after 20 commands, pasting truncated terminal logs loses what actually happened.
+
+I built DevTape: a single ~5 MB Rust CLI (`#![forbid(unsafe_code)]`) that records terminal I/O, HTTP/HTTPS, MCP tool calls, and Git diffs into one secret-scrubbed `.tape` file.
+
+https://github.com/sayyidsh/devtape
+```
+
+**Post 2/3**
+```text
+What's inside a `.tape` (DTP v0.1):
+- < 2ms zero-stall PTY passthrough (16 MiB bounded queue, never freezes your shell)
+- 128B sliding-window secret redaction across split chunks + `.devtape.toml` custom/entropy rules
+- Isolated `GIT_INDEX_FILE` shadow snapshots + surgical `devtape rewind --ago 5m --path ...`
+- Ed25519 `.tape.sig` provenance signing
+```
+
+**Post 3/3**
+```text
+Agents can debug their own runs via 8 read-only MCP tools (`devtape mcp --live`, including `tape_get_spans` causal DAGs), and anyone can inspect a `.tape` in the browser via WASM with zero install:
+https://sayyidsh.github.io/devtape/
+
+Install:
+`brew install sayyidsh/tap/devtape` or `cargo install devtape-cli`
+```
+
+### B. Show HN Draft (`v0.7.1`)
+
+- **Title:** `Show HN: DevTape – Record terminal, HTTP, MCP, and Git sessions into one scrubbed .tape file`
+- **URL:** `https://github.com/sayyidsh/devtape`
+- **First comment:**
+```text
+Hi HN,
+
+I built DevTape, an open, local-first protocol (DTP v0.1) and Rust CLI for recording what a developer, CI job, or AI coding agent actually did—terminal streams, localhost/HTTPS requests, MCP tool calls, per-command spans, and Git working-tree changes—into a single portable `.tape` archive.
+
+Why I built it: when an AI agent or a flaky CI run fails across a dozen shell commands and local API calls, raw terminal logs miss causal structure (which command caused which file mutation or HTTP 500), stall the terminal on stdout floods, or leak tokens split across read chunks.
+
+How it works (`10` Rust crates, `#![forbid(unsafe_code)]`, single ~5.1 MiB stripped binary):
+- Zero-stall PTY hot path (< 2 ms passthrough): raw terminal bytes go straight to stdout first, then into a 16 MiB bounded channel (`QoS-0` drops floods with a normative `DropMarker` instead of freezing the terminal).
+- Streaming split-chunk secret redaction (`OverlapScrubber`): 128-byte sliding window catches keys/tokens (`sk-...`, `ghp_...`, `AKIA...`, PEM keys, DB URLs, JWTs, plus `.devtape.toml` regex & Shannon entropy rules) even when split across PTY or HTTP chunk boundaries. `devtape export --review` shows every redaction before you share a `.tape`.
+- Non-destructive Git shadow snapshots & time-travel rewind: uses a temporary `GIT_INDEX_FILE` + FastCDC Blake3/Zstd CAS so your real `.git/index` and `git status` are untouched. `devtape rewind --ago 5m --path src/lib.rs` takes a byte-exact `pre-rewind` backup (`undo-rewind`) first.
+- Opt-in child-only HTTP/HTTPS (`--net`) & MCP (`--mcp`) capture: binds to `127.0.0.1:0` with an ephemeral per-session CA injected only into the child process (zero root, zero system trust-store changes).
+- Read-only MCP server (`devtape mcp --live` / `--tape`): 8 tools (`tape_summary`, `tape_get_failures`, `tape_get_spans`, `tape_get_diff`, `tape_get_http`, `tape_get_mcp`, `tape_search_logs`, `sessions_list`) so Claude Code, Codex, or any MCP client can inspect a session without executing untrusted commands.
+- Zero-install browser viewer (WASM `.tape` decoder, strict CSP, zero `innerHTML`, `OSC 52` stripping): https://sayyidsh.github.io/devtape/ (click "Load Sample Failing Tape" to try it without installing anything).
+
+ Spec (`RFC-0001`), 19 golden conformance vectors (tested across Rust, WASM/npm, and Python/PyO3), and threat model (`SECURITY.md`) are in the repo. Would love feedback on the protocol design and edge cases!
+```
+
+### C. `r/rust` Draft (`v0.7.1`)
+
+- **Title:** `DevTape v0.7: A 10-crate #![forbid(unsafe_code)] Rust CLI & open protocol (.tape) for recording scrubbed terminal, HTTP/HTTPS, MCP, and Git sessions`
+- **Body:**
+```markdown
+Hi r/rust! I've been building **DevTape** (`v0.7.1`), the reference Rust implementation of the **DevTape Protocol (DTP v0.1)** — a local-first container format (`.tape`) and single ~5.1 MiB binary for recording, scrubbing, signing, rewinding, and inspecting developer, CI, and AI-agent sessions.
+
+- **GitHub:** https://github.com/sayyidsh/devtape
+- **Zero-install WASM Timeline Viewer:** https://sayyidsh.github.io/devtape/ *(click "Load Sample Failing Tape")*
+
+### Rust Architecture Highlights (`#![forbid(unsafe_code)]` across all 10 crates)
+
+- **`dtp-codec` & `dtp-wasm`:** Hybrid Logical Clocks (`HlcTimestamp`) for causal ordering across concurrent producers, `DTAP01` Zstd + Blake3 framing, `1:100` decompression-bomb guard (`256 MiB` cap via `Read::take`), stateful `AnsiReplaySanitizer` (`OSC 52` clipboard-hijack stripping across split UTF-8 chunks), and a `wasm32-unknown-unknown` browser decoder.
+- **`devtape-pty`:** `portable-pty` + dedicated synchronous OS reader thread (`< 2 ms` passthrough budget) decoupled from `tokio` via a `16 MiB` byte-bounded channel (`QoS-0` emits `DropMarker` on stdout floods; `QoS-1` lossless for CI).
+- **`devtape-scrub`:** 128-byte sliding-window `OverlapScrubber` (bounded 4x word-boundary retention) catching split credentials (`PEM`, `DB_URL`, `AWS_KEY`, `GITHUB_TOKEN`, `JWT`, `.env` secrets) + `.devtape.toml` custom regex and Shannon `[entropy]` rules, attested in `TapeManifest`.
+- **`devtape-git`:** Isolated `GIT_INDEX_FILE` + `git write-tree` shadow snapshots + Gear-hash FastCDC chunking (`16–256 KiB`) in a Zstd/Blake3 CAS, with `rewind --ago --path` and byte-exact raw `undo-rewind` backups.
+- **`devtape-net`:** Child-only `127.0.0.1:0` HTTP & HTTPS (`CONNECT` TLS termination via `tokio-rustls` + dynamic per-host leaf certs signed by an ephemeral `rcgen` CA) with chunked request body decoding and split-boundary redaction.
+- **`devtape-core` & `devtape-mcp`:** Single-writer SQLite WAL actor (`300 ms` batching) queryable mid-session (`ps`, `tail --follow`, and 8 read-only stdio MCP tools including `tape_get_spans` causal span DAGs), Ed25519 `.tape.sig` provenance signing (`ring`), shell hooks (`zsh`/`bash`/`fish`/`pwsh`), and `asciinema` / `OTLP` / `MCP` importers.
+
+Checked in CI across Linux, macOS, and Windows (ConPTY) with 19 golden conformance vectors, micro/resource benchmarks, and `cargo-fuzz` ASan targets. Feedback on the crate design and `spec/RFC-0001-dtp-v0.1.md` is very welcome!
+```

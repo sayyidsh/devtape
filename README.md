@@ -1,7 +1,7 @@
 # DevTape
 
 [![CI](https://github.com/sayyidsh/devtape/actions/workflows/ci.yml/badge.svg)](https://github.com/sayyidsh/devtape/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/sayyidsh/devtape)](https://github.com/sayyidsh/devtape/releases/tag/v0.7.0)
+[![Release](https://img.shields.io/github/v/release/sayyidsh/devtape)](https://github.com/sayyidsh/devtape/releases/tag/v0.7.1)
 [![Live Viewer](https://img.shields.io/badge/Live_Viewer-GitHub_Pages-7dd9c8)](https://sayyidsh.github.io/devtape/)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
@@ -15,7 +15,7 @@ devtape view session.tape
 
 Known secret patterns are redacted while recording (add `--net --mcp` to capture HTTP and MCP traffic), and `devtape export --review` shows what was removed before you attach a `.tape` to a bug report. Anyone can open it in the [browser viewer](https://sayyidsh.github.io/devtape/) without installing anything.
 
-> **Versions:** the CLI is at v0.7.0; the on-disk format it implements is DevTape Protocol **DTP v0.1**. The two are versioned separately.
+> **Versions:** the CLI is at v0.7.1; the on-disk format it implements is DevTape Protocol **DTP v0.1**. The two are versioned separately.
 
 **DevTape** is the reference Rust implementation of the **DevTape Protocol (DTP v0.1)** — an open, local-first protocol for recording, scrubbing, signing, rewinding, replaying, importing, and inspecting developer and AI-agent execution sessions in a single portable `.tape` archive (`spec/RFC-0001-dtp-v0.1.md` & `spec/dtp_v1.proto`).
 
@@ -35,7 +35,7 @@ brew install sayyidsh/tap/devtape
 cargo install devtape-cli
 
 # Or download the prebuilt macOS Apple Silicon binary directly from GitHub Releases
-curl -fsSL https://github.com/sayyidsh/devtape/releases/download/v0.7.0/devtape-aarch64-apple-darwin.tar.gz | tar -xz && chmod +x devtape
+curl -fsSL https://github.com/sayyidsh/devtape/releases/download/v0.7.1/devtape-aarch64-apple-darwin.tar.gz | tar -xz && chmod +x devtape
 ```
 
 ## 3-Step Quickstart
@@ -45,9 +45,9 @@ curl -fsSL https://github.com/sayyidsh/devtape/releases/download/v0.7.0/devtape-
 devtape record --net --mcp --shell-hooks --auto-snapshot --out session.tape -- cargo test
 
 # 2. Sign & verify provenance, or export to reviewed diff-only .tape, standalone HTML, or sanitized asciicast (.cast)
-devtape keygen --out ~/.devtape/signing.key
+devtape keygen --out-key ~/.devtape/signing.key --out-pub ~/.devtape/signing.pub
 devtape sign session.tape --key ~/.devtape/signing.key
-devtape verify session.tape --pub ~/.devtape/signing.key.pub --require-signature
+devtape verify session.tape --pub ~/.devtape/signing.pub --require-signature
 devtape export <SESSION_ID> --profile diff-only --review --out bug-report.tape
 devtape export <SESSION_ID> --profile full --format html --out bug-report.html
 devtape export <SESSION_ID> --profile full --format asciicast --out demo.cast
@@ -72,7 +72,7 @@ Wrap any CI test or build step in 4 lines of YAML to automatically record `ext.c
 
 ```yaml
 - name: Run tests with DevTape failure capture
-  uses: sayyidsh/devtape@v0.7.0
+  uses: sayyidsh/devtape@v0.7.1
   with:
     command: cargo test --workspace
 ```
@@ -141,9 +141,9 @@ Recording uses a dedicated PTY hot-path reader thread (`< 2 ms` passthrough budg
 devtape doctor
 devtape demo-tape --out sample.tape
 devtape inspect sample.tape
-devtape keygen --out ~/.devtape/ci.key
+devtape keygen --out-key ~/.devtape/ci.key --out-pub ~/.devtape/ci.pub
 devtape sign sample.tape --key ~/.devtape/ci.key
-devtape verify sample.tape --pub ~/.devtape/ci.key.pub --require-signature --json
+devtape verify sample.tape --pub ~/.devtape/ci.pub --require-signature --json
 devtape shell-hook zsh
 devtape record --out session.tape --qos zero-stall --db sessions.db -- sh -c 'echo hello'
 devtape record --net --mcp --shell-hooks --auto-snapshot --out agent.tape -- claude -p "fix failing test"
@@ -177,6 +177,22 @@ printf 'Bearer example-token\n' | devtape scrub-check
 `view` prints a loopback URL (`http://127.0.0.1:<port>`) and runs until interrupted. It sanitizes dangerous terminal control sequences for display; its displayed integrity hash is that of the original archive. `crates/devtape-ui/index.html` (also hosted at [https://sayyidsh.github.io/devtape/](https://sayyidsh.github.io/devtape/)) includes a one-click sample failing session, displays JSON exports locally, and decodes binary `.tape` files natively in the browser via the compiled `dtp-wasm` WebAssembly module.
 
 `--net` captures both plain HTTP and decrypted HTTPS (`CONNECT` TLS termination via `tokio-rustls` + dynamic per-host leaf certificates signed by the session's ephemeral `rcgen` CA) as well as `Transfer-Encoding: chunked` request bodies via a child-only loopback proxy (`127.0.0.1:0`) without modifying the host environment or system trust store. `--mcp` sets `DTP_MCP_TRACE_DIR` so child `devtape mcp-proxy` invocations capture scrubbed `ext.mcp.v1` tool exchanges with latency and error metadata.
+
+### Record local agent sessions on macOS
+
+Build the CLI and set up recording launchers for Claude Code, Codex CLI, Antigravity CLI (`agy`), and TruFlow CLI. Run these commands from the DevTape checkout with Python 3 and the agent CLIs on `PATH`.
+
+```sh
+CARGO_INCREMENTAL=0 cargo build --locked --release -p devtape-cli
+scripts/devtape-agents setup
+eval "$(scripts/devtape-agents env)"
+```
+
+Launch the agents as usual from that shell. Interactive sessions use a PTY. Redirected commands forward the original stdin and keep stdout and stderr separate. Their tapes are indexed after the command exits, with up to 2 MiB of text captured per output stream. Archives are stored under `.devtape/agent-sessions/tapes/` in the DevTape checkout. Use `DEVTAPE_RECORD=off` to launch a single task without recording.
+
+Run `bash scripts/devtape-agents enable-user` from your account's terminal to install the launchers, CLI, recordings directory and SQLite index under `${XDG_STATE_HOME:-$HOME/.local/state}/devtape/agent-sessions`. This activates recording in new Bash and zsh terminals and registers the read-only DevTape MCP server with Claude Code, Codex, and `agy`. The user installation runs from the local disk after setup. Claude Code and Codex CLI can also connect to the server through the project launchers before user-level setup.
+
+Run a shell step on a TruFlow Desk by calling `scripts/devtape-agents run -- COMMAND [ARGS...]` using the absolute path to the DevTape checkout on that desk. For desk-managed MCP access, the generated `.devtape/agent-sessions/mcp.json` contains the `devtape` entry for the desk's workspace MCP registry. Desk jobs need the launcher and recording directory to be accessible on the desk that runs the job.
 
 ## SDKs & Language Bindings
 

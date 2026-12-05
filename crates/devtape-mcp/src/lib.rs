@@ -204,11 +204,13 @@ fn tools() -> Value {
     json!([
         {
             "name": "sessions_list",
+            "annotations": {"readOnlyHint": true, "openWorldHint": false},
             "description": "List active, stale, and completed sessions available for inspection",
             "inputSchema": {"type": "object", "properties": {}}
         },
         {
             "name": "tape_summary",
+            "annotations": {"readOnlyHint": true, "openWorldHint": false},
             "description": "Summarize a recorded or active live session",
             "inputSchema": {
                 "type": "object",
@@ -217,6 +219,7 @@ fn tools() -> Value {
         },
         {
             "name": "tape_get_failures",
+            "annotations": {"readOnlyHint": true, "openWorldHint": false},
             "description": "Read failed spans and dropped data",
             "inputSchema": {
                 "type": "object",
@@ -225,6 +228,7 @@ fn tools() -> Value {
         },
         {
             "name": "tape_get_diff",
+            "annotations": {"readOnlyHint": true, "openWorldHint": false},
             "description": "Read snapshots and Git metadata",
             "inputSchema": {
                 "type": "object",
@@ -233,6 +237,7 @@ fn tools() -> Value {
         },
         {
             "name": "tape_get_http",
+            "annotations": {"readOnlyHint": true, "openWorldHint": false},
             "description": "Read scrubbed HTTP/HTTPS exchanges (ext.http.v1)",
             "inputSchema": {
                 "type": "object",
@@ -241,6 +246,7 @@ fn tools() -> Value {
         },
         {
             "name": "tape_get_mcp",
+            "annotations": {"readOnlyHint": true, "openWorldHint": false},
             "description": "Read scrubbed MCP JSON-RPC exchanges (ext.mcp.v1)",
             "inputSchema": {
                 "type": "object",
@@ -249,6 +255,7 @@ fn tools() -> Value {
         },
         {
             "name": "tape_search_logs",
+            "annotations": {"readOnlyHint": true, "openWorldHint": false},
             "description": "Search sanitized recorded streams",
             "inputSchema": {
                 "type": "object",
@@ -264,6 +271,7 @@ fn tools() -> Value {
         },
         {
             "name": "tape_get_spans",
+            "annotations": {"readOnlyHint": true, "openWorldHint": false},
             "description": "Return the causal span tree, durations, exit codes, and OpenTelemetry span attributes",
             "inputSchema": {
                 "type": "object",

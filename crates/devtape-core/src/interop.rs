@@ -193,6 +193,7 @@ fn import_asciicast(
 
     let mut meta_scrubber = Scrubber::with_config(scrub_config)?;
     let mut stdout_scrubber = OverlapScrubber::with_config(scrub_config)?;
+    let mut stderr_scrubber = OverlapScrubber::with_config(scrub_config)?;
     let mut stdin_scrubber = OverlapScrubber::with_config(scrub_config)?;
 
     let base_ms = header
@@ -312,7 +313,7 @@ fn import_asciicast(
                 }
             }
             "e" => {
-                let scrubbed = meta_scrubber.scrub_str(&data_str);
+                let scrubbed = stderr_scrubber.push_chunk(&data_str);
                 if !scrubbed.is_empty() {
                     let seq = events.len() as u64 + 1;
                     events.push(EventEnvelope {
@@ -384,33 +385,21 @@ fn import_asciicast(
         }
     }
 
-    let rem_stdout = stdout_scrubber.finish();
-    if !rem_stdout.is_empty() {
-        let seq = events.len() as u64 + 1;
-        events.push(EventEnvelope {
-            seq,
-            hlc: clock.tick(last_wall_ms),
-            span_id: root_span_id.clone(),
-            parent_span_id: None,
-            event: CoreEvent::StreamChunk {
-                channel: StreamChannel::Stdout,
-                data: rem_stdout,
-            },
-        });
-    }
-    let rem_stdin = stdin_scrubber.finish();
-    if !rem_stdin.is_empty() {
-        let seq = events.len() as u64 + 1;
-        events.push(EventEnvelope {
-            seq,
-            hlc: clock.tick(last_wall_ms),
-            span_id: root_span_id.clone(),
-            parent_span_id: None,
-            event: CoreEvent::StreamChunk {
-                channel: StreamChannel::Stdin,
-                data: rem_stdin,
-            },
-        });
+    for (channel, scrubber) in [
+        (StreamChannel::Stdout, &mut stdout_scrubber),
+        (StreamChannel::Stderr, &mut stderr_scrubber),
+        (StreamChannel::Stdin, &mut stdin_scrubber),
+    ] {
+        let data = scrubber.finish();
+        if !data.is_empty() {
+            events.push(EventEnvelope {
+                seq: events.len() as u64 + 1,
+                hlc: clock.tick(last_wall_ms),
+                span_id: root_span_id.clone(),
+                parent_span_id: None,
+                event: CoreEvent::StreamChunk { channel, data },
+            });
+        }
     }
 
     let duration_ms = last_wall_ms.saturating_sub(base_ms);
@@ -439,6 +428,7 @@ fn import_asciicast(
 
     let redacted_count = meta_scrubber.redacted_count()
         + stdout_scrubber.redacted_count()
+        + stderr_scrubber.redacted_count()
         + stdin_scrubber.redacted_count();
     let ruleset_version = meta_scrubber.ruleset_version().to_string();
     let extensions: Vec<String> = extensions_set.into_iter().collect();
