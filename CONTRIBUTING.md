@@ -30,7 +30,7 @@ CARGO_INCREMENTAL=0 cargo fmt --all -- --check
 # 2. Lint all targets with warnings treated as errors
 CARGO_INCREMENTAL=0 cargo clippy --workspace --all-targets -- -D warnings
 
-# 3. Run all 42 unit, property, conformance, and subprocess integration tests
+# 3. Run all unit, property, 19-vector conformance, and subprocess integration tests
 CARGO_INCREMENTAL=0 cargo test --workspace
 
 # 4. Verify benchmark targets compile cleanly
@@ -72,21 +72,20 @@ From GitHub Actions, run **Codec Fuzz Campaign** on the commit you want to valid
 
 ---
 
-## Good First Issues & v0.2 Roadmap
+## Good First Issues & v0.8+ Roadmap
 
-Looking for a place to start? Here are high-impact areas ready for contributions:
+Looking for a place to start? Check open issues labeled `good first issue` or explore one of these scoped areas:
 
-1. **HTTPS `CONNECT` MITM Termination in `devtape-net` (`v0.2`):**
-   - `devtape-net` already generates an ephemeral per-session CA certificate via `rcgen` and injects `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, and `REQUESTS_CA_BUNDLE` solely into the child PTY environment.
-   - Next step: handle `CONNECT host:443` for loopback/dev targets by dynamically minting per-host leaf certificates signed by the session CA and terminating TLS with `tokio-rustls`.
-2. **Chunked Request Body Capture (`Transfer-Encoding: chunked`):**
-   - Extend `crates/devtape-net` to stream and decode chunked HTTP request bodies while preserving the `1 MiB` (`MAX_CAPTURED_BODY_BYTES`) truncation cap and 256-byte tail boundary guard.
-3. **CI Runner Extension (`ext.ci.v1`):**
-   - Detect common CI environments (GitHub Actions, GitLab CI, Buildkite) during `devtape record` and emit structured `ext.ci.v1` metadata (workflow, job, runner OS, failing test summary).
-4. **Browser WASM Bindings (`crates/dtp-wasm`):**
-   - Add an optional `wasm32-unknown-unknown` export target compiling `dtp_wasm::decode_and_sanitize_tape_json` into a standalone `.wasm` bundle for `web/viewer/index.html` so browsers without native `DecompressionStream('zstd')` can verify Blake3 integrity hashes client-side.
-5. **Custom Scrubber Rulesets:**
-   - Support user-defined redaction patterns via `.devtape/scrub.toml` while recording the custom ruleset hash in `RedactionAttestation`.
+1. **Shell Completions Subcommand (`devtape completions <zsh|bash|fish|pwsh>`):**
+   - Add deterministic shell tab-completion generation in `crates/devtape-cli` (`clap_complete`) while keeping the stripped release binary well below the 15 MB budget.
+2. **HTTP/2 & gRPC Exchange Capture in `devtape-net` (`v0.8`):**
+   - `devtape-net` currently captures HTTP/1.1 (including `CONNECT` TLS termination and chunked request bodies). Extend the loopback proxy with ALPN `h2` negotiation and scrubbed `ext.http.v1` / gRPC status metadata.
+3. **Debounced Background File-Watcher Snapshots (`v0.8`):**
+   - Complement `--shell-hooks --auto-snapshot` command-boundary checkpoints with an opt-in debounced working-tree watcher (`300 ms` coalescing) for non-interactive agent daemon runs.
+4. **GitHub Checks Failure Annotations in `devtape-action`:**
+   - Emit concise workflow annotations in `scripts/action/report.mjs` surfacing the first failed span command, exit code, and redacted count alongside the uploaded `.tape` artifact.
+5. **Go / C-ABI Reader Bindings for `dtp-codec`:**
+   - Complement the existing Rust (`dtp-codec`), JS/TS (`devtape-dtp-wasm`), and Python (`devtape-dtp`) SDKs with a minimal C-ABI or Go reader verified against all 19 golden conformance vectors in `spec/conformance/`.
 
 ---
 
