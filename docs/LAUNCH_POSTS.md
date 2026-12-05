@@ -297,7 +297,7 @@ Install:
 
 ### B. Show HN Draft (`v0.7.1`)
 
-- **Title:** `Show HN: DevTape – Record terminal, HTTP, MCP, and Git sessions into one scrubbed .tape file`
+- **Title (73 chars, within HN's 80-char limit):** `Show HN: DevTape – Record terminal, HTTP, MCP & Git into a scrubbed .tape`
 - **URL:** `https://github.com/sayyidsh/devtape`
 - **First comment:**
 ```text
