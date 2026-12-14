@@ -93,7 +93,13 @@ invoke() {
                       -c 'mcp_servers.devtape.default_tools_approval_mode="writes"') ;;
     esac
 
-    record "$cli" "$original" ${mcp_args[@]+"${mcp_args[@]}"} "$@"
+    # claude's --mcp-config is variadic: placed before the user's arguments it
+    # swallows a positional prompt as a config path. Put it after them instead.
+    if [[ $cli == claude ]]; then
+        record "$cli" "$original" "$@" ${mcp_args[@]+"${mcp_args[@]}"}
+    else
+        record "$cli" "$original" ${mcp_args[@]+"${mcp_args[@]}"} "$@"
+    fi
 }
 
 record() {
